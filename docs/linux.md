@@ -40,6 +40,14 @@ NVIDIA is preferred when several GPUs are available. SDL selects Wayland or X11;
 - **Memory overcommit.** One RADV system needed `sudo sysctl vm.overcommit_memory=1` (the
   NVIDIA test machine runs with the default, 0). If start-up fails with allocation or mapping
   errors, try it; what fails without it is not known yet.
+- **udmabuf size limit.** On RDNA4/RADV a host pointer over a shared memfd is refused, so
+  memory imports fall back to dma-buf through `/dev/udmabuf`. The kernel refuses ranges above
+  `size_limit_mb` (64 by default), including the 84, 96, 112 and 128 MiB ones; set it to 128
+  or more with `sudo sh -c 'echo 128 > /sys/module/udmabuf/parameters/size_limit_mb'`.
+  The import requires the memfd to be sealed with `F_SEAL_SHRINK`, the offset and size to be
+  page-aligned, and the whole guest range to lie inside views of one memfd with continuous
+  offsets. A range crossing two different memfds, or two disjoint offsets, is refused instead
+  of being handed to the GPU as a contiguous buffer.
 
 On first start, select a language, adjust brightness, choose Continue Offline, and create a
 character. Shaders compile as new scenes and effects appear, so initial visits can stutter.
