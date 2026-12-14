@@ -451,7 +451,10 @@ pub fn service_fault(addr: u64, write: bool, rip: u64) -> bool {
 }
 
 pub fn take_held(_out: &mut Vec<HeldRequest>) {}
-pub fn wait_held(_ms: u32) -> bool {
+/// No request ever comes: the wait alone, as without the Windows host's event (a service looping on
+/// it would otherwise spin).
+pub fn wait_held(ms: u32) -> bool {
+    std::thread::sleep(std::time::Duration::from_millis(ms as u64));
     false
 }
 pub fn release(_base: u64, _len: u64) -> Result<u64, String> {

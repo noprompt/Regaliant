@@ -100,7 +100,9 @@ pub fn held_now() -> u64 {
 /// Starts the service with `rel` (the executor's queue), the bitmap based at `base` (the
 /// written-bit map's span): holds may be made from now on. False when not hosted or started.
 pub fn start(rel: ::native::exec::Releaser, base: u64) -> bool {
-    if !crate::hosted::on() || ON.load(Ordering::Acquire) {
+    // (Only the Windows host holds pages: Linux's refuses every one, `platform::linux::hosted`, so
+    // there the service would have nothing to serve and each round's candidates be scanned for nothing.)
+    if cfg!(not(windows)) || !crate::hosted::on() || ON.load(Ordering::Acquire) {
         return false;
     }
     {
