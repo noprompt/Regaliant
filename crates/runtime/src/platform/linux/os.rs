@@ -185,7 +185,13 @@ pub unsafe fn VirtualAlloc(
             libc::MAP_PRIVATE
                 | libc::MAP_ANONYMOUS
                 | libc::MAP_NORESERVE
-                | if a != 0 { libc::MAP_FIXED_NOREPLACE } else { 0 },
+                | if a == 0 {
+                    0
+                } else if crate::platform::alloc::take_hold(a, e) {
+                    libc::MAP_FIXED
+                } else {
+                    libc::MAP_FIXED_NOREPLACE
+                },
             -1,
             0,
         )

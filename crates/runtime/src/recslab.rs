@@ -176,13 +176,12 @@ fn trim() {
     if k == 0 {
         return;
     }
-    use crate::platform::os::Win32::System::Memory::{VirtualFree, MEM_DECOMMIT};
     let b = BASE.load(Ordering::Acquire);
     let mut gone = [0u32; CAP];
     let mut g = 0;
     for &i in &out[..k] {
         READY[i as usize].store(false, Ordering::Release);
-        if unsafe { VirtualFree((b + i as usize * SLAB) as _, SLAB, MEM_DECOMMIT) } != 0 {
+        if unsafe { pages::decommit(b + i as usize * SLAB, SLAB) } {
             gone[g] = i;
             g += 1;
         } else {
@@ -247,6 +246,42 @@ fn held_long(p: usize) -> bool {
 }
 
 /// Milliseconds since the first slab (never 0).
+/// The slabs' pages from the system. On Linux directly: `platform::os::VirtualAlloc` keeps a map
+/// under a lock and allocates with it held, which inside a `Scope` would come back here.
+#[cfg(target_os = "linux")]
+mod pages {
+    pub unsafe fn reserve(n: usize) -> usize {
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), n, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
+        if p == libc::MAP_FAILED { 0 } else { p as usize }
+    }
+    pub unsafe fn release(p: usize, n: usize) {
+        unsafe { libc::munmap(p as _, n) };
+    }
+    /// (Pages come at their first touch.)
+    pub unsafe fn commit(_: usize, _: usize) -> bool {
+        true
+    }
+    pub unsafe fn decommit(p: usize, n: usize) -> bool {
+        unsafe { libc::madvise(p as _, n, libc::MADV_DONTNEED) == 0 }
+    }
+}
+#[cfg(not(target_os = "linux"))]
+mod pages {
+    use crate::platform::os::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+    pub unsafe fn reserve(n: usize) -> usize {
+        unsafe { VirtualAlloc(std::ptr::null(), n, MEM_RESERVE, PAGE_READWRITE) as usize }
+    }
+    pub unsafe fn release(p: usize, _: usize) {
+        unsafe { VirtualFree(p as _, 0, MEM_RELEASE) };
+    }
+    pub unsafe fn commit(p: usize, n: usize) -> bool {
+        unsafe { !VirtualAlloc(p as _, n, MEM_COMMIT, PAGE_READWRITE).is_null() }
+    }
+    pub unsafe fn decommit(p: usize, n: usize) -> bool {
+        unsafe { VirtualFree(p as _, n, MEM_DECOMMIT) != 0 }
+    }
+}
+
 fn now_ms() -> u64 {
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
@@ -257,8 +292,7 @@ fn base() -> usize {
     if b != 0 {
         return b;
     }
-    use crate::platform::os::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
-    let p = unsafe { VirtualAlloc(std::ptr::null(), RESERVE + SLAB, MEM_RESERVE, PAGE_READWRITE) } as usize;
+    let p = unsafe { pages::reserve(RESERVE + SLAB) };
     if p == 0 {
         return 0;
     }
@@ -266,7 +300,7 @@ fn base() -> usize {
     match BASE.compare_exchange(0, aligned, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => aligned,
         Err(other) => {
-            unsafe { VirtualFree(p as _, 0, MEM_RELEASE) };
+            unsafe { pages::release(p, RESERVE + SLAB) };
             other
         }
     }
@@ -298,9 +332,8 @@ fn take() -> usize {
         return 0;
     }
     if let Some(i) = again {
-        use crate::platform::os::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, PAGE_READWRITE};
         let s = b + i * SLAB;
-        if unsafe { VirtualAlloc(s as _, SLAB, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        if !unsafe { pages::commit(s, SLAB) } {
             let mut f = LISTS.lock();
             let n = f.gone;
             f.gones[n] = i as u32;
@@ -316,9 +349,8 @@ fn take() -> usize {
         NEXT.fetch_sub(1, Ordering::Relaxed);
         return 0;
     }
-    use crate::platform::os::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, PAGE_READWRITE};
     let s = b + i * SLAB;
-    if unsafe { VirtualAlloc(s as _, SLAB, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+    if !unsafe { pages::commit(s, SLAB) } {
         return 0;
     }
     COUNTS[2].fetch_add(1, Ordering::Relaxed);

@@ -53,6 +53,10 @@ character. Shaders compile as new scenes and effects appear, so initial visits c
 Preparation can compile those shaders before playing; its duration depends on hardware and
 cooling. No game files, keys or shader binaries are supplied by this repository.
 
+The process allocates with mimalloc and the native renderer's threads with their own slabs, as on
+Windows; `DS_ALLOC=system` puts the C library's allocator in mimalloc's place, for comparison. The log's `host heap:` line
+names the one in use.
+
 ## Controls, display and sound
 
 Keyboard, mouse and SDL gamepads (including Xbox, DualSense and DualShock 4) use the game's

@@ -15,6 +15,9 @@ mod cache;
 pub use cache::flush_instruction_cache;
 
 #[cfg(target_os = "linux")]
+#[path = "linux/alloc.rs"]
+pub mod alloc;
+#[cfg(target_os = "linux")]
 #[path = "linux/vm.rs"]
 pub mod vm;
 #[cfg(target_os = "linux")]

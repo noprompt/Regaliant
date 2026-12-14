@@ -247,7 +247,9 @@ fn run() -> Result<(), String> {
     info!("decrypted eboot SHA-256 {hash}; tested fingerprint match {}", hash == dsconfig::game::TESTED_EBOOT);
     cpucheck::check();
     mem::reserve_guest_range()?;
+    info!("host heap: {}", heap::name());
     gpu::resident::init_linux_faults();
+    recslab::start();
     hosted::init();
     tls::init_slot()?;
     let crash = std::fs::OpenOptions::new().create(true).append(true).open(run_dir.join("crash.log")).map_err(|e| e.to_string())?;

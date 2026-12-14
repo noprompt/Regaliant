@@ -50,6 +50,16 @@ fn mode() -> u8 {
 #[cold]
 fn decide() -> u8 {
     if MODE.compare_exchange(UNDECIDED, DECIDING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        // (Linux: nothing here may allocate, and the reservation and the environment's reads
+        // through `platform::os` do; mimalloc reads its own `MIMALLOC_*` variables.)
+        #[cfg(target_os = "linux")]
+        {
+            let m = if crate::platform::alloc::env_is_system() || !crate::platform::alloc::hold_guest_range() { SYSTEM } else { MIMALLOC };
+            MODE.store(m, Ordering::Release);
+            return m;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
         crate::mem::reserve_guest_range_early();
         // (Without the guest range the start ends at status 10 (`main`): Windows' heap then, so
         // mimalloc's segments, hinted into 2-6 TiB, do not appear in the report as the holder.
@@ -66,6 +76,7 @@ fn decide() -> u8 {
         }
         MODE.store(m, Ordering::Release);
         return m;
+        }
     }
     loop {
         let m = MODE.load(Ordering::Acquire);
@@ -77,6 +88,7 @@ fn decide() -> u8 {
 }
 
 /// `DS_ALLOC=system` (read without allocating).
+#[cfg(not(target_os = "linux"))]
 fn env_is_system() -> bool {
     crate::mem::env_is("DS_ALLOC", "system")
 }
@@ -89,6 +101,7 @@ fn env_is_system() -> bool {
 /// `DS_HEAP_OPTS=<option>=<value>,...` (tests; `15=1000,40=0` mimalloc's own defaults), read
 /// without allocating. Its option functions are compiled in without the crate's `extended`
 /// feature.
+#[cfg(not(target_os = "linux"))]
 fn set_options() {
     unsafe {
         mi_option_set(15, 100);
@@ -136,6 +149,7 @@ static SYSTEM_FOR_RANGE: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 pub fn name() -> &'static str {
     match MODE.load(Ordering::Acquire) {
         SYSTEM if SYSTEM_FOR_RANGE.load(Ordering::Relaxed) => "Windows heap (the guest range was held at the first allocation, reserved later: slower)",
+        SYSTEM if cfg!(target_os = "linux") => "the C library's (DS_ALLOC=system, or the guest range was held at the first allocation)",
         SYSTEM => "Windows heap (DS_ALLOC=system)",
         _ if OPTS_SET.load(Ordering::Relaxed) > 0 => "mimalloc (its free pages given back after 100 ms, then options from DS_HEAP_OPTS)",
         _ => "mimalloc (its free pages given back after 100 ms)",
