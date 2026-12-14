@@ -2038,6 +2038,16 @@ pub fn lanes_seen_right(vendor: u32, device: u32) -> bool {
     vendor == 0x10de && (0x1e00..0x2b80).contains(&device)
 }
 
+/// Devices beyond `lanes_seen_right`'s that take the lane modes on Linux, with the maximal
+/// reconvergence and the NaN rules still declared: AMD's Navi 48 (1002:7550, seen on an
+/// RX 9070 XT with RADV, Mesa 26.3.1). There the portable form of the froxel fog
+/// (cb83739fea041817) took 30.4 ms of the GPU a frame against 0.45 ms per lane, the picture alike
+/// in the tutorial's tunnel, the one place compared (2026-12-14). AMD's other designs are not
+/// checked, nor this one on Windows' driver.
+fn lanes_guarded(vendor: u32, device: u32) -> bool {
+    cfg!(target_os = "linux") && vendor == 0x1002 && device == 0x7550
+}
+
 /// `Decl` for device `p`.
 fn decide(instance: &ash::Instance, p: vk::PhysicalDevice) -> Decl {
     let forced = |n: &str| match std::env::var(n).ok().as_deref() {
@@ -2047,7 +2057,10 @@ fn decide(instance: &ash::Instance, p: vk::PhysicalDevice) -> Decl {
     };
     let pr = unsafe { instance.get_physical_device_properties(p) };
     let seen = lanes_seen_right(pr.vendor_id, pr.device_id);
-    let checked = forced("DS_NATIVE_PORTABLE").map_or(seen, |portable| !portable);
+    let guarded = lanes_guarded(pr.vendor_id, pr.device_id);
+    let checked = forced("DS_NATIVE_PORTABLE").map_or(seen || guarded, |portable| !portable);
+    // (What the modules declare for a driver not seen to keep those rules on its own.)
+    let declare = !checked || guarded;
     let exts = unsafe { instance.enumerate_device_extension_properties(p) }.unwrap_or_default();
     let has = |n: &std::ffi::CStr| exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|x| x == n));
     let mr_offered = has(ash::khr::shader_maximal_reconvergence::NAME) && has(ash::khr::shader_subgroup_uniform_control_flow::NAME) && {
@@ -2057,17 +2070,17 @@ fn decide(instance: &ash::Instance, p: vk::PhysicalDevice) -> Decl {
         unsafe { instance.get_physical_device_features2(p, &mut f2) };
         mr.shader_maximal_reconvergence == vk::TRUE && ucf.shader_subgroup_uniform_control_flow == vk::TRUE
     };
-    let max_reconv = forced("DS_NATIVE_MAX_RECONV").unwrap_or(!checked) && mr_offered;
+    let max_reconv = forced("DS_NATIVE_MAX_RECONV").unwrap_or(declare) && mr_offered;
     let mut fc = vk::PhysicalDeviceFloatControlsProperties::default();
     let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut fc);
     unsafe { instance.get_physical_device_properties2(p, &mut p2) };
     let nan_offered = (fc.shader_signed_zero_inf_nan_preserve_float16 == vk::TRUE) as u32 | ((fc.shader_signed_zero_inf_nan_preserve_float32 == vk::TRUE) as u32) << 1 | ((fc.shader_signed_zero_inf_nan_preserve_float64 == vk::TRUE) as u32) << 2;
-    let nan_widths = if forced("DS_NATIVE_NAN_PRESERVE").unwrap_or(!checked) { nan_offered } else { 0 };
+    let nan_widths = if forced("DS_NATIVE_NAN_PRESERVE").unwrap_or(declare) { nan_offered } else { 0 };
     let said = format!(
         "device {:04x}:{:04x} {} for the lane modes; {}; maximal reconvergence {} (offered: {mr_offered}); NaN rules declared for widths {nan_widths:#x} (offered: {nan_offered:#x})",
         pr.vendor_id,
         pr.device_id,
-        if seen { "seen right" } else { "not checked" },
+        if seen { "seen right" } else if guarded { "seen right with the rules declared" } else { "not checked" },
         if checked { "the lane modes by program" } else { "the portable modes" },
         if max_reconv { "declared" } else { "not declared" },
     );
@@ -4286,6 +4299,11 @@ mod decl_tests {
         assert!(!super::lanes_seen_right(0x10de, 0x2c02));
         assert!(!super::lanes_seen_right(0x1002, 0x744c));
         assert!(!super::lanes_seen_right(0x8086, 0x56a0));
+        // (Navi 48 on Linux alone; Navi 31 and 44 unchecked.)
+        assert_eq!(super::lanes_guarded(0x1002, 0x7550), cfg!(target_os = "linux"));
+        assert!(!super::lanes_guarded(0x1002, 0x744c));
+        assert!(!super::lanes_guarded(0x1002, 0x7590));
+        assert!(!super::lanes_guarded(0x10de, 0x7550));
     }
 
     #[cfg(feature = "tools")]
