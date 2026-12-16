@@ -82,6 +82,9 @@ pub struct Gpu {
     /// VK_EXT_external_memory_host (guest memory imported: alone mode's write-backs and copies
     /// in the GPU's order, `import_host`), and its pointers' and sizes' alignment.
     pub ext_host: Option<ash::ext::external_memory_host::Device>,
+    /// Guest memory imported as dma-bufs instead, where the device wants it (`dmabuf`).
+    #[cfg(unix)]
+    pub dma_buf: Option<crate::dmabuf::Importer>,
     pub import_align: u64,
     /// Every module declares maximal reconvergence (`decl`, `device_code`).
     pub max_reconv: bool,
@@ -2571,6 +2574,12 @@ impl Gpu {
         if want_host {
             ext_names.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
+        #[cfg(unix)]
+        let want_dma_buf = crate::dmabuf::extensions(props.vendor_id, &|n| has_ext(n));
+        #[cfg(unix)]
+        for n in want_dma_buf.iter().flatten() {
+            ext_names.push(n.as_ptr());
+        }
         // (The native presenter's swapchain, and this process's video memory and its budget as the
         // driver counts them, where the device offers them.)
         let want_swapchain = want_surface && has_ext(ash::khr::swapchain::NAME);
@@ -3010,6 +3019,8 @@ impl Gpu {
         let marker = want_marker.then(|| ash::amd::buffer_marker::Device::new(&instance, &device));
         let ext_mem = want_ext_mem.then(|| ash::khr::external_memory_win32::Device::new(&instance, &device));
         let ext_host = want_host.then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
+        #[cfg(unix)]
+        let dma_buf = want_dma_buf.map(|_| crate::dmabuf::Importer::new(&instance, &device));
         let queue = if offline() { vk::Queue::null() } else { unsafe { device.get_device_queue(family, 0) } };
         let pqueue = pq.then(|| unsafe { device.get_device_queue(family, 1) });
         // SAFETY: queues the device was made with (`fg_queues_from`).
@@ -3075,7 +3086,7 @@ impl Gpu {
             (None, gpl_said)
         };
         let m5_fns = (want_m5 && want_r2).then(|| ash::khr::maintenance5::Device::new(&instance, &device));
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>(), format!("{}{}", if want_r2 { "-r2" } else if robust1 { "-r1" } else { "" }, if req32.is_empty() { String::new() } else { format!("-s{:x}", req32.as_raw()) })), subgroup_size, sparse: sparse_ok, sparse_space: props.limits.sparse_address_space_size, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, hdr_md, fse, extras_on, extras_said, asks_on, asks_said, wait_idle_proxy, pqueue, fg_queues, fg_queues_said, memory_budget, pageable: want_pageable, robust: if want_r2 { 2 } else { robust1 as u8 }, m5: m5_fns, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>(), format!("{}{}", if want_r2 { "-r2" } else if robust1 { "-r1" } else { "" }, if req32.is_empty() { String::new() } else { format!("-s{:x}", req32.as_raw()) })), subgroup_size, sparse: sparse_ok, sparse_space: props.limits.sparse_address_space_size, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, #[cfg(unix)] dma_buf, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, hdr_md, fse, extras_on, extras_said, asks_on, asks_said, wait_idle_proxy, pqueue, fg_queues, fg_queues_said, memory_budget, pageable: want_pageable, robust: if want_r2 { 2 } else { robust1 as u8 }, m5: m5_fns, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
     }
 
     /// vkDeviceWaitIdle, through an upscaler SDK's proxy where it has the device (`Extras`: its
@@ -3255,7 +3266,7 @@ impl Gpu {
     /// The device's part of `import_host` for another thread (none without the extension): alone
     /// mode's imports are made on a worker of their own.
     pub fn host_importer(&self) -> Option<HostImporter> {
-        Some(HostImporter { device: self.device.clone(), ext: self.ext_host.clone()?, align: self.import_align, share_families: self.share_families.clone(), mem: self.mem })
+        Some(HostImporter { device: self.device.clone(), ext: self.ext_host.clone()?, #[cfg(unix)] dma_buf: self.dma_buf.clone(), align: self.import_align, share_families: self.share_families.clone(), mem: self.mem })
     }
 
     pub fn free_buffer(&self, b: Buffer) {
@@ -3768,6 +3779,9 @@ fn fault_counts(mut ask: impl FnMut(&mut vk::DeviceFaultCountsEXT) -> vk::Result
 pub struct HostImporter {
     device: ash::Device,
     ext: ash::ext::external_memory_host::Device,
+    /// `Gpu::dma_buf`.
+    #[cfg(unix)]
+    dma_buf: Option<crate::dmabuf::Importer>,
     /// `Gpu::import_align`.
     pub align: u64,
     share_families: Vec<u32>,
@@ -3811,12 +3825,21 @@ impl HostImporter {
         if ptr % self.align != 0 || size % self.align != 0 || size == 0 {
             return Err(format!("import of {ptr:#x}+{size:#x} not aligned to {:#x}", self.align));
         }
-        let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
+        #[allow(unused_mut)]
+        let mut ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
         unsafe {
             let mut props = vk::MemoryHostPointerPropertiesEXT::default();
-            let r = (self.ext.fp().get_memory_host_pointer_properties_ext)(self.device.handle(), ht, ptr as *const std::ffi::c_void, &mut props);
-            if r != vk::Result::SUCCESS {
-                return Err(format!("vkGetMemoryHostPointerPropertiesEXT: {r}"));
+            #[cfg(unix)]
+            let shared = self.dma_buf.as_ref().and_then(|d| d.open(ptr, size)).map(|(fd, bits)| {
+                ht = crate::dmabuf::HANDLE;
+                props.memory_type_bits = bits;
+                fd
+            });
+            if ht == vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT {
+                let r = (self.ext.fp().get_memory_host_pointer_properties_ext)(self.device.handle(), ht, ptr as *const std::ffi::c_void, &mut props);
+                if r != vk::Result::SUCCESS {
+                    return Err(format!("vkGetMemoryHostPointerPropertiesEXT: {r}"));
+                }
             }
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
             let mut ebi = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
@@ -3832,9 +3855,20 @@ impl HostImporter {
             };
             let mut imp = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(ht).host_pointer(ptr as *mut std::ffi::c_void);
             let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-            let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(mt).push_next(&mut imp).push_next(&mut fl);
+            let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(mt).push_next(&mut fl);
+            // (Linux on AMD: a dma-buf of the guest's shared memory where one was made, `dmabuf`;
+            // else the host pointer.)
+            #[cfg(unix)]
+            let mut shared = shared;
             let mut got = None;
-            if !around(&mut || got = Some(self.device.allocate_memory(&ai, None))) {
+            if !around(&mut || {
+                #[cfg(unix)]
+                if let Some(fd) = shared.take() {
+                    got = Some(crate::dmabuf::allocate(&self.device, ai, fd));
+                    return;
+                }
+                got = Some(self.device.allocate_memory(&ai.push_next(&mut imp), None));
+            }) {
                 self.device.destroy_buffer(buffer, None);
                 return Ok(None);
             }

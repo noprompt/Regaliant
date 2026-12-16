@@ -52,6 +52,8 @@ struct Region {
     committed: bool,
     mapped: bool,
     watch: bool,
+    /// A section view's file and the offset of `allocation` in it.
+    file: Option<(i32, u64)>,
 }
 struct Maps {
     regions: BTreeMap<usize, Region>,
@@ -207,6 +209,7 @@ pub unsafe fn VirtualAlloc(
             committed: commit,
             mapped: false,
             watch,
+            file: None,
         },
     );
     p
@@ -279,6 +282,7 @@ pub unsafe fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32 
                 committed: false,
                 mapped: false,
                 watch: false,
+                file: None,
             },
         );
         return 1;
@@ -305,6 +309,7 @@ pub unsafe fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32 
                     committed: false,
                     mapped: false,
                     watch: false,
+                    file: None,
                 },
             );
         } else {
@@ -481,7 +486,7 @@ pub unsafe fn CreateFileMappingW(
     lo: u32,
     _name: *const u16,
 ) -> HANDLE {
-    let fd = unsafe { libc::memfd_create(c"regaliant-section".as_ptr(), libc::MFD_CLOEXEC) };
+    let fd = unsafe { libc::memfd_create(c"regaliant-section".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
     if fd < 0 {
         return failure();
     }
@@ -492,7 +497,57 @@ pub unsafe fn CreateFileMappingW(
         }
         return failure();
     }
+    // (Its size never shrinks: what `section_dmabuf` needs of it. Refused, there are none.)
+    unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) };
     (fd as usize + 1) as HANDLE
+}
+/// A dma-buf of the pages [ptr, ptr + size) maps, when section views cover it all
+/// (/dev/udmabuf: the pages stay pinned while the dma-buf lives). None otherwise, the reason
+/// logged once when it is the device's.
+pub fn section_dmabuf(ptr: u64, size: u64) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    static DEVICE: std::sync::OnceLock<Option<OwnedFd>> = std::sync::OnceLock::new();
+    let device = DEVICE.get_or_init(|| match std::fs::OpenOptions::new().read(true).write(true).open("/dev/udmabuf") {
+        Ok(f) => Some(f.into()),
+        Err(e) => {
+            crate::warn!("/dev/udmabuf: {e}: guest memory is imported by host pointers, which AMD's driver refuses (very slow); the module udmabuf and access to the device are needed");
+            None
+        }
+    }).as_ref()?;
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Item { memfd: u32, pad: u32, offset: u64, size: u64 }
+    let mut items: Vec<Item> = Vec::new();
+    let (mut at, end) = (ptr as usize, (ptr + size) as usize);
+    {
+        let maps = MAPS.lock();
+        while at < end {
+            let (_, r) = maps.find(at)?;
+            let (fd, off) = r.file.filter(|_| r.mapped)?;
+            let (e, offset) = (r.end.min(end), off + (at - r.allocation) as u64);
+            let n = (e - at) as u64;
+            match items.last_mut() {
+                Some(i) if i.memfd == fd as u32 && i.offset + i.size == offset => i.size += n,
+                _ => items.push(Item { memfd: fd as u32, pad: 0, offset, size: n }),
+            }
+            at = e;
+        }
+    }
+    // struct udmabuf_create_list: flags (close on exec), count, then the items.
+    let mut list: Vec<u64> = vec![1 | (items.len() as u64) << 32];
+    for i in &items {
+        list.extend([i.memfd as u64 | (i.pad as u64) << 32, i.offset, i.size]);
+    }
+    const CREATE_LIST: libc::c_ulong = (1 << 30) | (8 << 16) | ((b'u' as libc::c_ulong) << 8) | 0x43;
+    let fd = unsafe { libc::ioctl(device.as_raw_fd(), CREATE_LIST, list.as_ptr()) };
+    if fd < 0 {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::warn!("udmabuf of {ptr:#x}+{size:#x} ({} parts): {}", items.len(), std::io::Error::last_os_error());
+        }
+        return None;
+    }
+    Some(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 pub unsafe fn MapViewOfFile3(
     section: HANDLE,
@@ -541,6 +596,7 @@ pub unsafe fn MapViewOfFile3(
             committed: true,
             mapped: true,
             watch: false,
+            file: Some((section as i32 - 1, off)),
         },
     );
     MEMORY_MAPPED_VIEW_ADDRESS { Value: p }
@@ -586,6 +642,7 @@ pub unsafe fn UnmapViewOfFile2(
                 protection: PAGE_NOACCESS,
                 committed: false,
                 mapped: false,
+                file: None,
                 ..r
             },
         );

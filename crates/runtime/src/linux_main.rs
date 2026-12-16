@@ -277,6 +277,8 @@ fn run() -> Result<(), String> {
     info!("Linux whole-run recording: {}", gpu::par::whole_run());
     info!("Linux recording quick wins: tsc={} static_bind={}", gpu::record_opts::tsc(), gpu::record_opts::static_bind());
     if offscreen { gpu::tune::set("headless_present", 0); }
+    // (Guest memory imported as dma-bufs of its shared memory on AMD: `native::dmabuf`.)
+    ::native::dmabuf::set_source(platform::os::section_dmabuf);
     if !headless && !load_only && native_rt::own() {
         // (The native renderer on its own: the SDL window alone, main's device never made; the
         // native device's instance takes SDL's surface extensions, its presenter the window.)
