@@ -5,6 +5,10 @@
 //! failures to local-data/native/ (the game's facts stay in local-data);
 //! `--write` also keeps the modules there. `--dyn`: the dynamic forms (`Spec::dyn_classes`) of
 //! the programs with images they never sample, the others counted as not compiled.
+//! `--device`: the modules written as this process's device takes them (`gpu::device_code`: maximal
+//! reconvergence and the NaN rules where decided; `DS_NATIVE_PORTABLE=1` decides as on AMD's and
+//! Intel's cards), each compute module's store key beside it in `keys.txt` (`c<key> <file>`, as
+//! `exec::build_compute` keys it), `--nest` and `--depth` as `--inspect`'s (the runtime's forms).
 //! `--wavesg`: every program with the wave as one subgroup asked for (`Spec::wave_sg`, the
 //! runtime's default where every compute subgroup of the device is 32 wide); `--lean`: the lean
 //! loads (`Spec::lean_loads`, the runtime's default); `--groups`: scalar loads in groups
@@ -36,6 +40,29 @@ struct Tally {
     failures: Vec<String>,
     handles: u64,
     max_words: (usize, u64),
+    /// `--device`: the compute modules' store keys (`c<key> <file>`).
+    keys: Vec<String>,
+}
+
+/// A compute module's store key as `exec::build_compute` makes it: `c1`, the code the driver is
+/// given, set 0's bindings (number, descriptor type), the push constants' size; None for a module
+/// with a binding that path refuses.
+fn compute_key(code: &[u32], bindings: &[rdna::translate::Binding]) -> Option<u64> {
+    use rdna::translate::BindingKind as K;
+    let mut k = native::store::Key::new(b"c1");
+    k.words(code);
+    for b in bindings {
+        let ty = match b.kind {
+            K::SgprUniform => 6u64,
+            K::SgprData | K::Buffer(_) | K::Gds | K::Debug | K::Watchdog | K::LodStats | K::Marks => 7,
+            K::Address(_) => continue,
+            _ => return None,
+        };
+        k.u64(b.binding as u64);
+        k.u64(ty);
+    }
+    k.u64(native::gpu::PUSH_BYTES as u64);
+    Some(k.get())
 }
 
 /// A program's hash over its decoded words (from its start to its last
@@ -57,6 +84,8 @@ fn main() {
     let mut wavesg = false;
     // (`--lean`: the lean loads, `Spec::lean_loads`, as the runtime has them by default.)
     let mut lean = false;
+    // (`--device`: the modules as the device takes them, their compute keys in `keys.txt`.)
+    let mut device = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--threads" => threads = args.next().and_then(|v| v.parse().ok()).unwrap_or(6).max(1),
@@ -66,7 +95,8 @@ fn main() {
             "--wavesg" => wavesg = true,
             // (`--inspect` with `--dis`: the program's instructions too; with `--nest`, read below.)
             "--lean" => lean = true,
-            "--dis" | "--nest" | "--depth" | "--noguards" | "--smemwide" | "--perlane" | "--votes" | "--counts" | "--groups" | "--nogroups" => {}
+            "--device" => device = true,
+            "--dis" | "--nest" | "--depth" | "--noguards" | "--smemwide" | "--perlane" | "--votes" | "--counts" | "--groups" | "--nogroups" | "--exe" => {}
             // (`--spec <file>`: read below.)
             "--spec" => {
                 args.next();
@@ -75,7 +105,7 @@ fn main() {
             // instruction, `rdna::translate::DEBUG_LINES`.)
             "--lines" => rdna::translate::DEBUG_LINES.store(true, std::sync::atomic::Ordering::Relaxed),
             // (Read below, with its hash.)
-            "--inspect" | "--probe" => {
+            "--inspect" | "--probe" | "--find" => {
                 args.next();
             }
             _ => root = Some(std::path::PathBuf::from(a)),
@@ -86,9 +116,31 @@ fn main() {
         std::process::exit(2);
     };
     let t0 = std::time::Instant::now();
-    let (bundles, bad) = shaderlib::read_game(&root);
+    let (mut bundles, bad) = shaderlib::read_game(&root);
+    // `--exe`: the executable's own shaders too (decrypted/eboot.bin), as the executable's own
+    // (`Spec::dyn_sampled`: their dynamic forms type sampled images by their views too).
+    if std::env::args().any(|a| a == "--exe") {
+        match shaderlib::read_executable(&root) {
+            Ok(b) => bundles.push(b),
+            Err(e) => eprintln!("native-compile: the executable's shaders not read: {e}"),
+        }
+    }
     // `--inspect <hash>`: one program's translation: the lane model, the
     // translator's warnings, the plan's resources and loads.
+    // `--find <text>`: the hash and kind of every program whose bundle's path holds the text.
+    if let Some(t) = std::env::args().skip_while(|a| a != "--find").nth(1) {
+        for b in &bundles {
+            if !b.path.contains(t.as_str()) {
+                continue;
+            }
+            for p in &b.programs {
+                if let Some(o) = shaderlib::Object::parse(&p.object) {
+                    println!("{:016x} {} {}", program_hash(&o, p), o.kind().name(), b.path);
+                }
+            }
+        }
+        return;
+    }
     if let Some(h) = std::env::args().skip_while(|a| a != "--inspect").nth(1).and_then(|h| u64::from_str_radix(&h, 16).ok()) {
         for b in &bundles {
             for p in &b.programs {
@@ -182,7 +234,7 @@ fn main() {
                             println!("warning: {w}");
                         }
                         println!("handles: {}", lay.handles.iter().map(|h| format!("{}:{:?}", h.resource, h.kind)).collect::<Vec<_>>().join(", "));
-                        println!("dynamic images: {:#x}", rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay));
+                        println!("dynamic images: {:#x}", rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay, pp.spec.dyn_sampled));
                         // (The module's words to local-data/native/<hash>.spv, for `rdnadis --spvdis`;
                         // the game's data stays in local-data.)
                         let path = cwd.join("local-data").join("native").join(format!("{h:016x}.spv"));
@@ -234,7 +286,9 @@ fn main() {
                     let h = program_hash(&o, p);
                     let kind = o.kind().name();
                     let key = (origin.to_string(), kind.clone());
+                    let exe_own = origin == shaderlib::Origin::Executable.name();
                     let res = native::compile::prepare(p).and_then(|mut pp| {
+                        pp.spec.dyn_sampled = exe_own;
                         pp.spec.wave_sg |= wavesg;
                         pp.spec.lean_loads = lean;
                         pp.spec.smem_groups = std::env::args().any(|a| a == "--groups");
@@ -243,9 +297,13 @@ fn main() {
                         if std::env::args().any(|a| a == "--perlane") && pp.kind == shaderlib::Kind::Compute {
                             pp.spec.per_lane = true;
                         }
+                        pp.spec.dom_nest |= std::env::args().any(|a| a == "--nest");
+                        if std::env::args().any(|a| a == "--depth") {
+                            native::compile::compare_on_depth(&mut pp);
+                        }
                         if dynamic {
                             let lay = rdna::translate::native::layout(&pp.insts, &pp.plan, &pp.spec)?;
-                            if rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay) == 0 {
+                            if rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay, pp.spec.dyn_sampled) == 0 {
                                 return Err("not part of the native dynamic forms (no image it never samples)".into());
                             }
                             pp.spec.dyn_classes = true;
@@ -275,8 +333,15 @@ fn main() {
                                         t.max_words = (out.spirv.len(), h);
                                     }
                                     if let Some(w) = &write {
-                                        let bytes: Vec<u8> = out.spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
-                                        let _ = std::fs::write(w.join(format!("{h:016x}-{kind}.spv")), bytes);
+                                        let code = if device { native::gpu::device_code(&out.spirv) } else { std::borrow::Cow::Borrowed(&out.spirv[..]) };
+                                        let bytes: Vec<u8> = code.iter().flat_map(|x| x.to_le_bytes()).collect();
+                                        let file = format!("{h:016x}-{kind}.spv");
+                                        let _ = std::fs::write(w.join(&file), bytes);
+                                        if device {
+                                            if let Some(k) = compute_key(&code, &out.bindings) {
+                                                t.keys.push(format!("c{k:016x} {file}"));
+                                            }
+                                        }
                                     }
                                 }
                                 Err(e) => {
@@ -327,5 +392,8 @@ fn main() {
     if std::fs::create_dir_all(&out).is_ok() {
         let _ = std::fs::write(out.join("compile.txt"), &r);
         let _ = std::fs::write(out.join("compile-failures.txt"), t.failures.join("\n"));
+        if let (true, Some(w)) = (device, &write) {
+            let _ = std::fs::write(w.join("keys.txt"), t.keys.join("\n"));
+        }
     }
 }

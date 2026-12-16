@@ -1,5 +1,67 @@
 # Changelog
 
+## 0.2.3
+
+- A stutter that came back about every second is fixed. It came on PCs with less than about 4 GB
+  of memory free, even with 32 GB installed, and on 8 GB cards. In several logs from players it
+  was most of the stutter, and it held the frame rate down too.
+- Random crashes during play are fixed. When the graphics driver took over some of the game's
+  memory, a few bytes the game had just written could be lost.
+- One cause of the distance or the whole screen turning black, white, green or blue (the fog fault)
+  is fixed. It can still happen. Restarting the game clears it, and the search goes on.
+- On AMD RX 5000 and 6000 cards the crash or white screen at the start is fixed. It was tested
+  with AMD's own driver, but not on a real card yet (issue #53).
+- On AMD and Intel cards many shaders ran in a way they were not made for. This likely caused the
+  black parts in the sky and the very low frame rates some saw (issues #65 and #68). Not yet
+  tested on a real card. The shader preparation runs once more there after this update.
+- Choosing an option in Graphics & Display no longer changes a controller button (issue #71).
+- Up to 9 percent more frames in the busiest places.
+- The performance overlay shows the right 1% and 0.1% lows with DLSS Frame Generation on RTX 50
+  cards. Before, it showed about half.
+
+## 0.2.2
+
+- On AMD RX 6000 cards the game no longer shows a white screen and closes. AMD's newer drivers
+  crashed on how the game's lighting shaders were built, and they are now built in a way the
+  driver accepts (issue #53).
+- After a graphics driver update the shader preparation now also rebuilds the shaders your own
+  play had made. Before, the game rebuilt those while you played, with freezes of a few seconds.
+- On PCs with 16 GB of memory the game no longer squeezes its own memory when other programs
+  need some. This caused heavy stutters on some PCs.
+- The freeze of about two seconds at the studio logo on a first start is gone.
+- Effects the game resets by filling their memory are now always reset. Before, some resets were
+  skipped, which may have left old images behind.
+- A frozen picture now leaves a report in the log, so its cause can be found.
+- A new game starts in Windows' language, subtitles included, as a PS5 starts in its own. The
+  subtitles keep their own setting in Settings > Language > Subtitles Language (issue #68).
+- On RTX 20 and 30 cards a flickering tower edge, stepped edges and shimmer on walls are fixed
+  (issue #67). Not yet tested on such a card.
+- Reflex no longer clashes with the game showing its frames, which the graphics driver could
+  take badly.
+- Shaders that read past their data now read zeros on every graphics card, as on the PS5. Other
+  drivers than NVIDIA's RTX 40 could read wrong values or crash there. The launcher's shader
+  preparation runs once more after this update.
+
+## 0.2.1
+
+- The 60 FPS limit holds on fast fixed-refresh screens such as 320 Hz (issue #60).
+- The game no longer ends at its start when the graphics card refuses DLSS Frame Generation's
+  setup. It plays on without DLSS and frame generation instead (issue #63).
+- Frame generation works again when the game starts with it on. Before, it showed no generated
+  frames until it was turned off and on.
+- On GTX 10 series cards the game may no longer stop at its start with the graphics card not
+  responding. It now builds its shaders the older way there. Not yet tested on such a card.
+- On AMD RX 6000 cards the game no longer closes in the first minute. AMD's driver fails on a
+  few shaders there, and the game now plays on without them (issue #53).
+- DLSS Model in Graphics & Display picks NVIDIA's model letter for DLSS. Default keeps NVIDIA's
+  choice for each mode.
+- On 8 GB cards and on PCs short of memory the game swaps textures in and out less, so long
+  sessions stay smoother.
+- DLSS gets cleaner motion data. This may help the white character some saw in character
+  creation (issue #61).
+- A possible cause of the distance turning black or white (the fog fault) is fixed. If it still
+  happens, please report it with your log.
+
 ## 0.2.0
 
 - The native renderer, made for PC graphics cards, now draws the game. The old renderer

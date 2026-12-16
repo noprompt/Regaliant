@@ -59,3 +59,12 @@ pub fn own_ns() -> u64 {
     if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) } != 0 { return 0; }
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
+
+/// This process's page faults that read the disk since its start (Linux: the major faults of
+/// /proc/self/stat), for the memory line.
+pub fn hard_faults() -> Option<u32> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    // (After the command's closing parenthesis: state, ppid, ... majflt is the 10th field.)
+    rest.split_whitespace().nth(9)?.parse::<u64>().ok().map(|v| v as u32)
+}

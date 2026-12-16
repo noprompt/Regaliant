@@ -133,3 +133,8 @@ pub mod framegen {
     pub fn capture_alpha(_cmd: vk::CommandBuffer, _t: &OutputTargets, _layer: vk::ImageView, _layout: vk::ImageLayout) {}
     pub fn finish_shot(_fence: vk::Fence) {}
 }
+
+/// A file's version from its version resource (Windows' DLLs); none on Linux.
+pub fn file_version(_path: &std::path::Path) -> Option<String> {
+    None
+}

@@ -143,6 +143,7 @@ struct Window {
 }
 
 use crate::platform::thread_times::thread_times;
+pub use crate::platform::thread_times::hard_faults;
 
 /// The window's kernel share and context switches by thread kind (`profile
 /// report`): tick-charged thread times, so shares, not exact ms.

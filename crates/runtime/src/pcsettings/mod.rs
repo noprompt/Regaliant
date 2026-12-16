@@ -233,7 +233,7 @@ pub fn graphics_items() -> Vec<Item> {
             label: s("Texture Detail"),
             // (A card's video memory: `::native::exec::tex_less`; Automatic is Reduced where the
             // card's budget at the start is under 6 GB, 2026-12-12.)
-            tooltip: s("Reduced saves video memory for cards of 6 GB. Automatic picks it on such cards."),
+            tooltip: s("Reduced saves video memory for cards of 6 GB. Automatic picks it on such cards and when video memory runs short."),
             kind: ItemKind::Choice(vec![s("Automatic"), s("Full"), s("Reduced")], 0),
         },
         Item {
@@ -241,6 +241,12 @@ pub fn graphics_items() -> Vec<Item> {
             label: s("Sharpening"),
             tooltip: s("Sharpens the image. Off is the original."),
             kind: ItemKind::Choice(vec![s("Off"), s("25%"), s("50%"), s("75%"), s("100%")], 0),
+        },
+        Item {
+            id: s("DlssModel"),
+            label: s("DLSS Model"),
+            tooltip: s("The DLSS model for every Upscaling mode. Default lets NVIDIA choose the best one for each mode."),
+            kind: ItemKind::Choice(vec![s("Default"), s("J"), s("K"), s("L"), s("M")], 0),
         },
         #[cfg(windows)]
         Item {
@@ -303,11 +309,16 @@ pub fn graphics_items() -> Vec<Item> {
     // files are there and the card has not been found without it, or FSR's where its library is
     // there and the device has its queues, `native_rt::framegen::may_offer`; main's renderer's
     // only with its switch, `framegen::enabled`, not in 0.1.10.)
-    // (Linux keeps its own FSR3 row, `crate::gpu::framegen`; the filter is for Windows' DLSS-G and AMD's.)
+    // (Linux keeps its own FSR3 row, `crate::gpu::framegen`; the filter is for Windows' DLSS-G and AMD's.
+    // DLSS Model only where native offers DLSS.)
     #[cfg(windows)]
-    return items.into_iter().filter(|i| i.id != "FrameGeneration" || crate::native_rt::framegen::may_offer() || crate::gpu::upscale::framegen::enabled()).collect();
+    return items
+        .into_iter()
+        .filter(|i| i.id != "FrameGeneration" || crate::native_rt::framegen::may_offer() || crate::gpu::upscale::framegen::enabled())
+        .filter(|i| i.id != "DlssModel" || (crate::native_rt::own() && crate::native_rt::upscale::offers(crate::gpu::upscale::Kind::Dlss)))
+        .collect();
     #[cfg(not(windows))]
-    items
+    items.into_iter().filter(|i| i.id != "DlssModel" || (crate::native_rt::own() && crate::native_rt::upscale::offers(crate::gpu::upscale::Kind::Dlss))).collect()
 }
 
 /// Geometry Detail's tessellation per option (density, fade-out start, smallest edge): None for
@@ -453,6 +464,10 @@ pub fn apply() {
         AA_XESS => "xess",
         _ => "off",
     }); }
+    // (Not waited for: an emptied draw draws nothing, and the title's jobs stopped for the counts
+    // in every frame: +9% at the slowest spot, 16 of 16 pairs (NATIVE-FINDINGS.md 2026-12-16).
+    // `DS_COUNT_STOP=1`: the title's own.)
+    convar::want("cullZeroIndexIndirectCalls", (std::env::var("DS_COUNT_STOP").ok().as_deref() != Some("1")).then_some(0));
     convar::want("r_bloomEnable", (get("Bloom") == Some(0)).then_some(0));
     let vignette_off = get("Vignette") == Some(0);
     convar::want("r_vignetteOverrideEnable", vignette_off.then_some(1));
@@ -495,6 +510,7 @@ pub fn apply() {
     // Frame Generation: Off or the multiplier (the card's largest at most), the native
     // renderer's own (`native_rt::framegen`) where it runs, else main's renderer's.
     if crate::native_rt::own() {
+        crate::native_rt::upscale::set_dlss_model(get("DlssModel").unwrap_or(0));
         crate::native_rt::framegen::set_choice(get("FrameGeneration").unwrap_or(0));
     } else if crate::gpu::upscale::framegen::enabled() {
         crate::gpu::upscale::framegen::set_player_choice(get("FrameGeneration").unwrap_or(0) + 1);
@@ -1231,6 +1247,8 @@ struct ListNames {
     tip_key: &'static str,
     heading_key: &'static str,
     value: (f32, f32, f32),
+    /// Its rows' design width (`bindings::focused_row` knows the bindings lists by theirs).
+    width: f32,
 }
 
 /// The bindings lists' value column (short action names: the arrows from x 225 to 485 of 520).
@@ -1238,10 +1256,10 @@ const BINDING_VALUE: (f32, f32, f32) = (0.635, 0.34, 180.0);
 /// The settings lists' (longer names such as "Texture Filtering": the column ~20 further right).
 const SETTING_VALUE: (f32, f32, f32) = (0.672, 0.31, 165.0);
 
-const KEY_LIST: ListNames = ListNames { screen: "PCKeyBindings", opener: "PC_BindingsOpen", open_key: "PC_BINDINGS_OPEN", tip_key: "PC_BINDINGS_OPEN_TIP", heading_key: "PC_BINDINGS_HEADING", value: BINDING_VALUE };
-const PAD_LIST: ListNames = ListNames { screen: "PCPadBindings", opener: "PC_PadBindingsOpen", open_key: "PC_PADBIND_OPEN", tip_key: "PC_PADBIND_OPEN_TIP", heading_key: "PC_PADBIND_HEADING", value: BINDING_VALUE };
-const GRAPHICS_LIST: ListNames = ListNames { screen: "PCGraphics", opener: "PC_GraphicsOpen", open_key: "PC_GRAPHICS_OPEN", tip_key: "PC_GRAPHICS_OPEN_TIP", heading_key: "PC_GRAPHICS_HEADING", value: SETTING_VALUE };
-const GAME_LIST: ListNames = ListNames { screen: "PCGame", opener: "PC_GameOpen", open_key: "PC_GAME_OPEN", tip_key: "PC_GAME_OPEN_TIP", heading_key: "PC_GAME_HEADING", value: SETTING_VALUE };
+const KEY_LIST: ListNames = ListNames { screen: "PCKeyBindings", opener: "PC_BindingsOpen", open_key: "PC_BINDINGS_OPEN", tip_key: "PC_BINDINGS_OPEN_TIP", heading_key: "PC_BINDINGS_HEADING", value: BINDING_VALUE, width: bindings::KEYS_WIDTH };
+const PAD_LIST: ListNames = ListNames { screen: "PCPadBindings", opener: "PC_PadBindingsOpen", open_key: "PC_PADBIND_OPEN", tip_key: "PC_PADBIND_OPEN_TIP", heading_key: "PC_PADBIND_HEADING", value: BINDING_VALUE, width: bindings::PAD_WIDTH };
+const GRAPHICS_LIST: ListNames = ListNames { screen: "PCGraphics", opener: "PC_GraphicsOpen", open_key: "PC_GRAPHICS_OPEN", tip_key: "PC_GRAPHICS_OPEN_TIP", heading_key: "PC_GRAPHICS_HEADING", value: SETTING_VALUE, width: bindings::ROW_WIDTH };
+const GAME_LIST: ListNames = ListNames { screen: "PCGame", opener: "PC_GameOpen", open_key: "PC_GAME_OPEN", tip_key: "PC_GAME_OPEN_TIP", heading_key: "PC_GAME_HEADING", value: SETTING_VALUE, width: bindings::ROW_WIDTH };
 
 /// The key binding rows (`bindings::ACTIONS`).
 fn binding_items() -> Vec<Item> {
@@ -1303,8 +1321,8 @@ fn bindings_browser(f: &mut cgpr::File, choice: &cgpr::Entity, names: &ListNames
         let mut p = Payload::parse(&f.comps[idx].payload).ok_or("Element unreadable")?;
         let Body::Fields(fields) = &mut p.value.body else { return Err("Element without fields".into()) };
         match fields.iter_mut().find(|(k, _)| *k == h("Width")) {
-            Some((_, v)) => *v = raw_u32(bindings::ROW_WIDTH.to_bits()),
-            None => fields.push((h("Width"), raw_u32(bindings::ROW_WIDTH.to_bits()))),
+            Some((_, v)) => *v = raw_u32(names.width.to_bits()),
+            None => fields.push((h("Width"), raw_u32(names.width.to_bits()))),
         }
         let cat = f.comps[idx].cat;
         f.comps.push(cgpr::Component { cat, payload: p.ser() });

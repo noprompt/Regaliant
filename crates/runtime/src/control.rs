@@ -269,11 +269,12 @@ fn dispatch(line: &str, flip: u64) -> Result<(), String> {
                 let name: String = parts.next().unwrap_or("burst").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
                 let count = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(30);
                 let rest: Vec<&str> = parts.collect();
-                // (The native renderer on its own: every frame its presenter shows, small, from
-                // what reaches the window; `burst <name> <count> [width]`, 640 pixels wide by
-                // default, up to 3600 frames.)
+                // (The native renderer on its own: every frame its presenter shows, from what
+                // reaches the window; `burst <name> <count> [width]`, the window's picture's size
+                // by default (640 pixels wide until 2026-12-13, which averaged single frames'
+                // faults away: the tours as players see the game), up to 3600 frames.)
                 if native_rt::own() {
-                    let width = rest.first().and_then(|v| v.parse::<u32>().ok()).unwrap_or(640);
+                    let width = rest.first().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
                     native_rt::present::request_burst(name, count.clamp(1, 3600), width);
                 } else {
                     let count = count.clamp(1, 600);
