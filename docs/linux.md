@@ -40,11 +40,22 @@ NVIDIA is preferred when several GPUs are available. SDL selects Wayland or X11;
 - **Memory overcommit.** One RADV system needed `sudo sysctl vm.overcommit_memory=1` (the
   NVIDIA test machine runs with the default, 0). If start-up fails with allocation or mapping
   errors, try it; what fails without it is not known yet.
+- **AMD cards and the native renderer.** Guest memory reaches the GPU through `/dev/udmabuf`
+  (RADV refuses host pointers into the shared memory the game's memory lives in): the kernel
+  module `udmabuf` and read/write access to the device are needed (systemd usually gives the
+  logged-in user access). `DS_LINUX_UDMABUF=0` turns it off, `1` uses it on any card. On an
+  RX 9070 or 9070 XT (PCI id 1002:7550) the native renderer takes the faster lane modes for a few
+  compute programs, as NVIDIA's RTX 20-40 do: the volumetric fog takes 0.45 ms of the GPU a frame
+  instead of 30. `DS_NATIVE_PORTABLE=1` forces the portable ones.
 
 On first start, select a language, adjust brightness, choose Continue Offline, and create a
 character. Shaders compile as new scenes and effects appear, so initial visits can stutter.
 Preparation can compile those shaders before playing; its duration depends on hardware and
 cooling. No game files, keys or shader binaries are supplied by this repository.
+
+The process allocates with mimalloc and the native renderer's threads with their own slabs, as on
+Windows; `DS_ALLOC=system` puts the C library's allocator in mimalloc's place, for comparison. The log's `host heap:` line
+names the one in use.
 
 ## Controls, display and sound
 

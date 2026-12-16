@@ -106,6 +106,20 @@ pub fn offers(k: crate::gpu::upscale::Kind) -> bool {
     }
 }
 
+/// The DLSS Model setting as DLSS's preset for every mode (`DLSSPreset`, Streamline's sl_dlss.h
+/// 2.14.16): 0 Default (NVIDIA's choice for each mode: K for Quality, Balanced and DLAA, M for
+/// Performance, L for Ultra Performance), 10 J, 11 K, 12 L, 13 M. Taken at the next evaluation.
+pub static DLSS_PRESET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The DLSS Model setting's option (Default, J, K, L, M as 0 to 4): its preset from now.
+pub fn set_dlss_model(option: u32) {
+    const PRESETS: [u32; 5] = [0, 10, 11, 12, 13];
+    let p = PRESETS[option.min(4) as usize];
+    if DLSS_PRESET.swap(p, Relaxed) != p {
+        crate::info!("native upscaler: DLSS Model {}", ["Default", "J", "K", "L", "M"][option.min(4) as usize]);
+    }
+}
+
 /// The device was made: the upscalers it runs are known from now (`offers`).
 static UPSCALERS_KNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -538,6 +552,12 @@ fn make_device_dlss(dir: &std::path::Path, asks: &[::native::gpu::Ask]) -> Resul
         crate::info!("native upscaler: DLSS not offered: {why}");
         return ::native::gpu::Gpu::new_asking(None, asks);
     }
+    // (The versions of the player's own DLSS file and Streamline's, for the reports: GitHub issue
+    // 61's fault was seen with one player's DLSS only, 2026-12-14.)
+    {
+        let v = |f: &str| crate::gpu::upscale::file_version(&dir.join(f)).unwrap_or_else(|| "none".into());
+        crate::info!("native upscaler: DLSS files: nvngx_dlss.dll {}, sl.dlss.dll {}, nvngx_dlssg.dll {}", v("nvngx_dlss.dll"), v("sl.dlss.dll"), v("nvngx_dlssg.dll"));
+    }
     // (Its crash safety: `dlss_check`.)
     if let Err(why) = super::dlss_check::may_load(&dir) {
         crate::warn!("native upscaler: DLSS not offered: {why}");
@@ -626,7 +646,25 @@ fn make_device_dlss(dir: &std::path::Path, asks: &[::native::gpu::Ask]) -> Resul
     };
     let g = ::native::gpu::Gpu::new_asking(Some(&x), asks);
     sl_messages();
-    let g = g?;
+    // (A device Streamline's additions keep from being made (DLSS Frame Generation's and Reflex's
+    // extensions and queues): made again without them, frame generation off for the session, the
+    // game going on. An RTX 5070 laptop with the driver's own Streamline plugins refused them
+    // with ERROR_INITIALIZATION_FAILED and the game ended at its start, GitHub issue 63.)
+    // (`DS_NATIVE_SIM_SL_DEVICE_FAIL=1`, a test: the first device taken as refused.)
+    let g = if std::env::var("DS_NATIVE_SIM_SL_DEVICE_FAIL").ok().as_deref() == Some("1") {
+        drop(g);
+        Err("ERROR_INITIALIZATION_FAILED (simulated)".to_string())
+    } else {
+        g
+    };
+    let g = match g {
+        Ok(g) => g,
+        Err(e) => {
+            crate::warn!("native upscaler: the device with Streamline's additions was not made ({e}): made without them, DLSS, DLSS Frame Generation and Reflex unavailable this session (the title's TAA, FSR and XeSS remain)");
+            super::framegen::refuse("the device could not be made with DLSS Frame Generation's additions");
+            return ::native::gpu::Gpu::new_asking(None, asks);
+        }
+    };
     crate::info!("native upscaler: DLSS's additions to the device {}{}", g.extras_said, if g.extras_on { "; the window's surface and the swapchain through Streamline's proxies" } else { "" });
     SL_DEVICE.store(g.extras_on, Relaxed);
     if g.extras_on {
@@ -718,7 +756,9 @@ pub struct Plan {
 pub static PLAN: Mutex<Option<Plan>> = Mutex::new(None);
 
 /// What the composite drawn again left for the output pass: the title's composite target's guest
-/// base, the sizes, our composite's sampled heap index (`Front::upscale_output_pass`).
+/// base, the sizes, our composite's sampled heap index (`Front::upscale_output_pass`), and the
+/// title's images at the render size drawn again at the output size this frame (`links`: the
+/// composite first, then the targets of the passes after it that read one, `Front::upscale_chain`).
 #[derive(Clone, Copy, Debug)]
 pub struct Done {
     pub flip: u64,
@@ -726,6 +766,26 @@ pub struct Done {
     pub r: (u32, u32),
     pub o: (u32, u32),
     pub index: u32,
+    pub links: [Option<Link>; LINKS],
+}
+
+/// A title's image at the render size that stage B drew again at the output size this frame: its
+/// guest base, native's image's sampled heap index and its view as a target.
+#[derive(Clone, Copy, Debug)]
+pub struct Link {
+    pub base: u64,
+    pub index: u32,
+    pub view: vk::ImageView,
+}
+
+/// The images a frame's stage B draws again at most: the composite and the passes after it.
+pub const LINKS: usize = 4;
+
+impl Done {
+    /// The image drawn again for the title's image at `base`, if this frame has one.
+    pub fn link(&self, base: u64) -> Option<Link> {
+        self.links.iter().flatten().find(|l| l.base == base).copied()
+    }
 }
 
 pub static DONE: Mutex<Option<Done>> = Mutex::new(None);
@@ -783,6 +843,8 @@ pub struct Up {
     last_logged: ((u32, u32), (u32, u32)),
     /// The camera of the last evaluation (a cut against it: a new history).
     last_cam: Option<crate::jitter::Cam>,
+    /// The exposure the last evaluation's dispatch was given by the title (0: none yet).
+    last_expo: f32,
     /// Cuts seen.
     cuts: u64,
     /// New histories begun (each said with its reasons, the first 64, then at powers of two).
@@ -797,6 +859,9 @@ pub struct Up {
     /// Stage B's depth-of-field tiles at the output size / 16: the image, its sampled view, its
     /// sampled and storage heap indices (the composite may read them either way).
     pub tiles: Option<(NImage, vk::ImageView, u32, Option<(vk::ImageView, u32)>)>,
+    /// Stage B's images of the passes after the composite, by their order in the frame
+    /// (`chain_image`): the image, its sampled view, its sampled heap index, its target view.
+    pub chain: Vec<Option<(NImage, vk::ImageView, u32, vk::ImageView)>>,
     /// The exposure the upscaler is given: a 1x1 R32 image the title's exposure (its TAA's
     /// constants' first float) is copied into before each evaluation.
     expo: Option<(NImage, vk::ImageView)>,
@@ -1058,6 +1123,8 @@ pub struct TaaInputs {
     pub output_view: vk::ImageView,
     /// The exposure's device address (0: none found).
     pub exposure: u64,
+    /// The exposure as the title wrote it for this dispatch (0: not read).
+    pub exposure_value: f32,
     /// The title's mask of what its TAA takes mostly from the current frame (`TAA_MASK`).
     pub mask: Option<(crate::gpu::images::ImageKey, Img)>,
     /// A storage view of it made for this evaluation (retired after it).
@@ -1272,7 +1339,7 @@ fn cut_of(c: &crate::jitter::Cam, l: &crate::jitter::Cam) -> Option<String> {
 
 impl Up {
     fn new() -> Up {
-        Up { ui: UiScale { k: None, failed: false, img: None }, fsr: None, dlss: None, xess: None, failed: [None, None, None, None], last_choice: Choice::Off, dlss_range: None, xess_range: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None, last_cam: None, cuts: 0, resets: 0, expo_watch: None, expo: None, mask_k: None, mask_failed: false, react: None, motion_k: None, motion_failed: false, mclean: None, fg_in: FgIn { hudless: None, ui: None, empty: None, drawn: None } }
+        Up { ui: UiScale { k: None, failed: false, img: None }, fsr: None, dlss: None, xess: None, failed: [None, None, None, None], last_choice: Choice::Off, dlss_range: None, xess_range: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None, chain: Vec::new(), last_cam: None, last_expo: 0.0, cuts: 0, resets: 0, expo_watch: None, expo: None, mask_k: None, mask_failed: false, react: None, motion_k: None, motion_failed: false, mclean: None, fg_in: FgIn { hudless: None, ui: None, empty: None, drawn: None } }
     }
 
     /// Upscaler `c` cannot run: said once, the title's TAA from now on while it is chosen.
@@ -1705,6 +1772,17 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     }
     if up.evals > 0 && up.last_choice != ch {
         why_new.push(format!("{} after {}", ch.name(), up.last_choice.name()));
+    }
+    // (A jump of the exposure in one frame, a scene's own against another's, starts a new history
+    // too: the title's eye adaptation moves it by a few percent a frame. GitHub issue 61's
+    // session went from 82.7 to 833 at character creation two frames before the camera's cut,
+    // and its character was then drawn white with black blotches with DLSS.)
+    let ev = t.exposure_value;
+    if up.evals > 0 && up.last_expo > 0.0 && ev > 0.0 && (ev / up.last_expo > EXPO_JUMP || up.last_expo / ev > EXPO_JUMP) {
+        why_new.push(format!("the exposure went from {} to {ev}", up.last_expo));
+    }
+    if ev > 0.0 && ev.is_finite() {
+        up.last_expo = ev;
     }
     let reset = !why_new.is_empty();
     if reset {
@@ -2190,7 +2268,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
                 (None, None, Some(x)) => x.lock().map_err(|_| "XeSS's lock was poisoned".to_string()).and_then(|mut x| x.record(&device, cb, &deval)),
                 (None, Some((d, mode, auto, camera)), _) => match (SL.get(), d.lock()) {
                     (Some(sl), Ok(mut d)) => {
-                        let r = match d.prepare(*mode, size, *auto) {
+                        let r = match d.prepare(*mode, size, *auto, DLSS_PRESET.load(Relaxed)) {
                             Ok(Some(old)) => {
                                 DLSS_STALE.lock().unwrap_or_else(|e| e.into_inner()).push(old);
                                 Ok(())
@@ -2452,6 +2530,9 @@ impl SendBuf {
     }
 }
 
+/// The factor between two frames' exposures that starts a new history.
+const EXPO_JUMP: f32 = 4.0;
+
 /// The exposure watch's slots (one a flip, read once the GPU is past it).
 const EXPO_SLOTS: u64 = 64;
 
@@ -2487,6 +2568,8 @@ const CUT_COS: f32 = 0.64;
 pub const TAG_EVAL: u64 = 0xa1;
 pub const TAG_TILES: u64 = 0xa3;
 pub const TAG_COMPOSITE: u64 = 0xa4;
+/// Stage B's chain: a target's contents enlarged, a pass after the composite drawn again.
+pub const TAG_CHAIN: u64 = 0xaa;
 pub const TAG_CONSTS_IN: u64 = 0xa5;
 pub const TAG_CONSTS_OUT: u64 = 0xa6;
 /// Frame generation's inputs where no upscaler runs (`fg_alone`).
@@ -2519,6 +2602,110 @@ pub fn done_for(flip: u64) -> bool {
 
 pub fn take_done(flip: u64) -> Option<Done> {
     DONE.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|d| d.flip == flip)
+}
+
+/// This flip's composite drawn again and not yet read (`DONE`): the title's composite's base
+/// and the render size.
+pub fn done_peek(flip: u64) -> Option<(u64, (u32, u32))> {
+    DONE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|d| d.flip == flip).map(|d| (d.comp_base, d.r))
+}
+
+/// This flip's stage B so far (`DONE`), not taken.
+pub fn done_get(flip: u64) -> Option<Done> {
+    DONE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|d| d.flip == flip).copied()
+}
+
+/// A pass after the composite drawn again at the output size this flip (`Front::upscale_chain`):
+/// its target's image added to the frame's links, in place of an earlier one at the same base.
+/// False when the frame has no room left (`LINKS`).
+pub fn link_add(flip: u64, l: Link) -> bool {
+    let mut g = DONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(d) = g.as_mut().filter(|d| d.flip == flip) else { return false };
+    let slot = d.links.iter().position(|x| x.is_some_and(|x| x.base == l.base)).or_else(|| d.links.iter().position(Option::is_none));
+    match slot {
+        Some(k) => {
+            d.links[k] = Some(l);
+            true
+        }
+        None => false,
+    }
+}
+
+/// A pass after the composite not drawn again (`Front::upscale_chain_plan`): said once a program
+/// and reason, 32 at most.
+pub fn chain_note(hash: u64, why: &str, line: String) {
+    static SEEN: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() < 32 && !g.iter().any(|(h, w)| *h == hash && w == why) {
+        g.push((hash, why.to_string()));
+        crate::warn!("native upscaler: {line}");
+    }
+}
+
+/// A pass after the composite drawn again at the output size `o` (`Front::upscale_chain_draw`,
+/// `linked`: into native's image of its target, else into an image drawn again): counted, said
+/// the first time of each kind and at powers of two.
+pub fn note_chain(flip: u64, linked: bool, o: (u32, u32)) {
+    static N: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    let n = N[linked as usize].fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() {
+        let what = if linked { "reading an image drawn again, into native's image of its target" } else { "into an image drawn again" };
+        crate::info!("native upscaler: passes after the composite drawn again at {}x{} {what}: {n} so far (flip {flip})", o.0, o.1);
+    }
+}
+
+/// Native's image for the `slot`th pass after the composite that a frame draws again
+/// (`Front::upscale_chain`), at the output size `o` in `format`: its sampled heap index and its
+/// view as a target. Kept by slot, not by the title's image (its heap indices are not given
+/// again), made again when the size or format changes.
+pub fn chain_image(ex: &mut Exec, img: &mut super::images::Reg, slot: usize, format: vk::Format, o: (u32, u32)) -> Result<(u32, vk::ImageView, vk::Image), String> {
+    use rdna::translate::NumClass;
+    use rdna::translate::native::HEAP_SAMPLED;
+    let mut g = UP.lock().unwrap_or_else(|e| e.into_inner());
+    let up = g.get_or_insert_with(Up::new);
+    if let Some(Some(c)) = up.chain.get(slot) {
+        if c.0.desc.format == format && (c.0.desc.width, c.0.desc.height) == o {
+            return Ok((c.2, c.3, c.0.image));
+        }
+    }
+    while up.chain.len() <= slot {
+        up.chain.push(None);
+    }
+    if let Some((n, v, _, a)) = up.chain[slot].take() {
+        ex.retire_image(n, vec![v, a]);
+    }
+    let n = ex.make_image(&ImageDesc { format, width: o.0, height: o.1, layers: 1, levels: 1, ty3d: false, cube: false })?;
+    let v = match ex.image_view(&n, vk::ImageViewType::TYPE_2D, format, vk::ComponentMapping::default(), 0, 1, 0, 1, false) {
+        Ok(v) => v,
+        Err(e) => {
+            ex.retire_image(n, Vec::new());
+            return Err(format!("a pass's image after the composite at {}x{}: {e}", o.0, o.1));
+        }
+    };
+    let a = match ex.attachment_view(&n, format, 0, 0) {
+        Ok(a) => a,
+        Err(e) => {
+            ex.retire_image(n, vec![v]);
+            return Err(format!("a pass's image after the composite at {}x{} as a target: {e}", o.0, o.1));
+        }
+    };
+    let Some(i) = img.own_index(false, NumClass::Float) else {
+        ex.retire_image(n, vec![v, a]);
+        return Err("no heap index left for a pass's image after the composite".into());
+    };
+    ex.heap_put_ordered(HEAP_SAMPLED, i, v, vk::Sampler::null());
+    crate::info!("native upscaler: the image of pass {slot} after the composite made at {}x{} ({format:?})", o.0, o.1);
+    let image = n.image;
+    up.chain[slot] = Some((n, v, i, a));
+    Ok((i, a, image))
+}
+
+/// `DS_NATIVE_COMP_READERS=1` (diagnosis): the draws that read the title's composite after
+/// native drew it again, each program and target listed once with the images it reads (the
+/// menus' character, 2026-12-13: their output pass reads another image).
+pub fn comp_readers_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_COMP_READERS").ok().as_deref() == Some("1"))
 }
 
 /// The composite drawn again: said the first time and when its sizes change.

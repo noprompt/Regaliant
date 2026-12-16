@@ -60,3 +60,39 @@ pub fn thread_times() -> HashMap<u32, (u64, u64, u64)> {
 pub fn own_ns() -> u64 {
     (crate::gpu::threadcpu::ms(crate::gpu::threadcpu::own_cycles()) * 1_000_000.0) as u64
 }
+
+/// This process's page faults that read the disk since its start (Windows' hard faults, the
+/// process record's count at +0x10, from the system's process list). One call of a few ms: for
+/// the memory line only.
+pub fn hard_faults() -> Option<u32> {
+    let mut buf: Vec<u64> = vec![0; 1 << 17];
+    let mut ok = false;
+    for _ in 0..4 {
+        let mut need = 0u32;
+        let st = unsafe { NtQuerySystemInformation(5, buf.as_mut_ptr() as *mut _, (buf.len() * 8) as u32, &mut need) };
+        if st == 0 {
+            ok = true;
+            break;
+        }
+        // STATUS_INFO_LENGTH_MISMATCH: a larger buffer.
+        if st as u32 != 0xC000_0004 {
+            return None;
+        }
+        buf = vec![0; (need as usize / 8 + 1) * 2];
+    }
+    if !ok {
+        return None;
+    }
+    let (pid, rd32) = (std::process::id() as u64, |o: usize| (buf[o / 8] >> (o % 8 * 8)) as u32);
+    let mut at = 0usize;
+    while at + 0x100 <= buf.len() * 8 {
+        if buf[(at + 0x50) / 8] == pid {
+            return Some(rd32(at + 0x10));
+        }
+        match rd32(at) as usize {
+            0 => return None,
+            next => at += next,
+        }
+    }
+    None
+}

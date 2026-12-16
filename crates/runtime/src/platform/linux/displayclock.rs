@@ -50,3 +50,9 @@ pub fn timer_grid() -> bool {
 }
 pub static MODE_MILLIHZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60000);
 pub fn nominal_refresh() -> f64 { MODE_MILLIHZ.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0 }
+
+/// Windows' grid of refreshes for a frame limit between two refresh counts (`displayclock`); none on
+/// Linux, where `lock` makes no vblank grid.
+pub fn mixed_refreshes(_display_hz: f64, _limit_fps: f64) -> Option<f64> {
+    None
+}

@@ -32,6 +32,9 @@ pub mod addrbook;
 pub mod capture;
 pub mod check;
 pub mod compile;
+pub mod crashguard;
+#[cfg(unix)]
+pub mod dmabuf;
 pub mod exec;
 pub mod gpu;
 pub mod guards;

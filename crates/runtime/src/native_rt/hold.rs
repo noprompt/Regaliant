@@ -100,7 +100,9 @@ pub fn held_now() -> u64 {
 /// Starts the service with `rel` (the executor's queue), the bitmap based at `base` (the
 /// written-bit map's span): holds may be made from now on. False when not hosted or started.
 pub fn start(rel: ::native::exec::Releaser, base: u64) -> bool {
-    if !crate::hosted::on() || ON.load(Ordering::Acquire) {
+    // (Only the Windows host holds pages: Linux's refuses every one, `platform::linux::hosted`, so
+    // there the service would have nothing to serve and each round's candidates be scanned for nothing.)
+    if cfg!(not(windows)) || !crate::hosted::on() || ON.load(Ordering::Acquire) {
         return false;
     }
     {
@@ -275,6 +277,22 @@ pub fn release(pages: &[u64], why: Why) -> u64 {
     }
     if set.is_empty() {
         return 0;
+    }
+    // (`DS_NATIVE_EXEC_TRACE_WATCH`: releases in the traced program's watched buffers logged, the
+    // first 200.)
+    {
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        let mut by: BTreeMap<u64, u64> = BTreeMap::new();
+        for &p in &set {
+            if let Some(b) = super::exec::trace_watched(p) {
+                *by.entry(b).or_default() += 1;
+            }
+        }
+        for (b, n) in by {
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 200 {
+                crate::info!("native hold: watched buffer {b:#x}: {n} of its held pages released ({why:?})");
+            }
+        }
     }
     let base = st.base;
     // (The words as they will be: these pages' bits cleared there first, in the bitmap only once

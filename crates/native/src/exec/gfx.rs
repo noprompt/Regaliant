@@ -80,11 +80,13 @@ pub struct Targets {
 #[derive(Clone, Copy, Debug)]
 pub enum DrawArgs {
     Direct { count: u32, instances: u32, first_vertex: u32, first_instance: u32 },
-    /// Indices at this guest address (in the mirror).
-    Indexed { count: u32, instances: u32, index: u64, ty: vk::IndexType, base_vertex: i32, first_instance: u32 },
+    /// Indices at this guest address (in the mirror), the title's index buffer `index_bytes` long
+    /// (INDEX_BUFFER_SIZE: past it its GPU reads index 0).
+    Indexed { count: u32, instances: u32, index: u64, ty: vk::IndexType, base_vertex: i32, first_instance: u32, index_bytes: u64 },
     /// Up to `max` records of `stride` bytes at `args` (the count at
-    /// `count` when given), indexed from `index` when given; all in the mirror.
-    Indirect { args: u64, max: u32, stride: u32, count: Option<u64>, index: Option<(u64, vk::IndexType)> },
+    /// `count` when given), indexed from `index` when given (its address, type and the index
+    /// buffer's bytes); all in the mirror.
+    Indirect { args: u64, max: u32, stride: u32, count: Option<u64>, index: Option<(u64, vk::IndexType, u64)> },
 }
 
 fn blend_factor(f: u32) -> vk::BlendFactor {
@@ -135,8 +137,8 @@ fn batch_on() -> bool {
 #[derive(Clone, Copy)]
 enum Call {
     Direct { count: u32, instances: u32, first_vertex: u32, first_instance: u32 },
-    Indexed { count: u32, instances: u32, index: u64, ty: vk::IndexType, base_vertex: i32, first_instance: u32 },
-    Indirect { buf: vk::Buffer, off: u64, max: u32, stride: u32, count: Option<u64>, index: Option<(u64, vk::IndexType)> },
+    Indexed { count: u32, instances: u32, index: u64, ty: vk::IndexType, base_vertex: i32, first_instance: u32, index_bytes: u64 },
+    Indirect { buf: vk::Buffer, off: u64, max: u32, stride: u32, count: Option<u64>, index: Option<(u64, vk::IndexType, u64)> },
 }
 
 /// A draw kept in a batch until it is recorded (`Exec::record_draw`).
@@ -335,6 +337,12 @@ pub struct GfxLibs {
     link_max_ns: std::sync::atomic::AtomicU64,
     refused: std::sync::atomic::AtomicU64,
     notes: std::sync::Mutex<Vec<String>>,
+    /// AMD's driver reads a library's shader modules again as a pipeline is linked from it, on a
+    /// thread of its own too (26.10.2: freed as Vulkan allows, the first links crashed it at
+    /// amdvlk64+0x21c4b42 and +0x1ba6e5, the white screen of RX 6000 cards; the player's driver
+    /// run here without the card, 2026-12-16): the modules of the libraries kept live as long as
+    /// they do there.
+    modules: Option<std::sync::Mutex<Vec<vk::ShaderModule>>>,
 }
 
 fn lib_index(kind: u8) -> usize {
@@ -366,7 +374,7 @@ fn rect_out(param_mask: u32, ps_in: u32) -> u32 {
 }
 
 impl GfxLibs {
-    pub fn new(device: &ash::Device, heap_layout: vk::DescriptorSetLayout) -> Result<GfxLibs, String> {
+    pub fn new(device: &ash::Device, heap_layout: vk::DescriptorSetLayout, keep_modules: bool) -> Result<GfxLibs, String> {
         let b0: Vec<vk::DescriptorSetLayoutBinding> = (0..GFX_STAGE_BINDINGS).chain(GFX_PS_BASE..GFX_PS_BASE + GFX_STAGE_BINDINGS).map(|b| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL)).collect();
         let set_layout = vkr(unsafe { device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&b0), None) }, "the libraries' set 0 layout")?;
         let sets = [set_layout, heap_layout];
@@ -389,7 +397,17 @@ impl GfxLibs {
             link_max_ns: Default::default(),
             refused: Default::default(),
             notes: Default::default(),
+            modules: keep_modules.then(Default::default),
         })
+    }
+
+    /// The modules of a library just made: freed, or kept where the driver needs them at a link
+    /// (`modules`; `linked`: the library is kept to link from).
+    fn modules_done(&self, dev: &ash::Device, linked: bool, ms: impl Iterator<Item = vk::ShaderModule>) {
+        match &self.modules {
+            Some(k) if linked => k.lock().unwrap_or_else(|e| e.into_inner()).extend(ms),
+            _ => ms.for_each(|m| unsafe { dev.destroy_shader_module(m, None) }),
+        }
     }
 
     /// Whether a stage's bindings fit the shared layout from `base`.
@@ -451,7 +469,7 @@ impl GfxLibs {
     pub fn vertex(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, rect: bool, depth_clamp: bool, ps_in: u32) -> Result<vk::Pipeline, String> {
         let gs = rect.then(|| rdna::translate::gs::rect_list_gs(vo.param_mask, rect_out(vo.param_mask, ps_in)));
         let key = Self::vertex_key(vo, gs.as_deref(), depth_clamp);
-        self.lib(b'v', key, &|| self.make_vertex(f, vo, gs.as_deref(), depth_clamp, key))
+        self.lib(b'v', key, &|| self.make_vertex(f, vo, gs.as_deref(), depth_clamp, key, true))
     }
 
     /// The preparation's (`libprep`): the vertex stage's library made into the store, not kept;
@@ -459,7 +477,7 @@ impl GfxLibs {
     pub fn prepare_vertex(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, rect: bool, depth_clamp: bool) -> Result<(), String> {
         let gs = rect.then(|| rdna::translate::gs::rect_list_gs(vo.param_mask, rect_out(vo.param_mask, 0)));
         let key = Self::vertex_key(vo, gs.as_deref(), depth_clamp);
-        let p = self.make_vertex(f, vo, gs.as_deref(), depth_clamp, key)?;
+        let p = self.make_vertex(f, vo, gs.as_deref(), depth_clamp, key, false)?;
         unsafe { f.device.destroy_pipeline(p, None) };
         Ok(())
     }
@@ -475,7 +493,7 @@ impl GfxLibs {
         k.get()
     }
 
-    fn make_vertex(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, gs: Option<&[u32]>, depth_clamp: bool, key: u64) -> Result<vk::Pipeline, String> {
+    fn make_vertex(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, gs: Option<&[u32]>, depth_clamp: bool, key: u64, linked: bool) -> Result<vk::Pipeline, String> {
         let dev = &f.device;
         {
             let vm = stage_module(dev, &vo.spirv)?;
@@ -486,9 +504,9 @@ impl GfxLibs {
                     return Err(e);
                 }
             };
-            let mut stages = vec![vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vm).name(c"main")];
+            let mut stages = vec![crate::gpu::stage_info(vk::ShaderStageFlags::VERTEX, vm)];
             if let Some(m) = gm {
-                stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::GEOMETRY).module(m).name(c"main"));
+                stages.push(crate::gpu::stage_info(vk::ShaderStageFlags::GEOMETRY, m));
             }
             let vps = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
             let rs = vk::PipelineRasterizationStateCreateInfo::default().depth_clamp_enable(depth_clamp).polygon_mode(vk::PolygonMode::FILL).line_width(1.0);
@@ -496,12 +514,7 @@ impl GfxLibs {
             let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
             let info = vk::GraphicsPipelineCreateInfo::default().flags(vk::PipelineCreateFlags::LIBRARY_KHR).stages(&stages).viewport_state(&vps).rasterization_state(&rs).dynamic_state(&dy).layout(self.layout).push_next(&mut lib);
             let r = Self::through(f, b'v', key, info);
-            unsafe {
-                dev.destroy_shader_module(vm, None);
-                if let Some(m) = gm {
-                    dev.destroy_shader_module(m, None);
-                }
-            }
+            self.modules_done(dev, linked && r.is_ok(), std::iter::once(vm).chain(gm));
             r
         }
     }
@@ -509,13 +522,13 @@ impl GfxLibs {
     /// The pixel stage's library (none: a draw without one), made at its first use.
     pub fn pixel(&self, f: &super::PipeFactory, po: Option<&rdna::translate::Output>) -> Result<vk::Pipeline, String> {
         let key = Self::pixel_key(po);
-        self.lib(b'f', key, &|| self.make_pixel(f, po, key))
+        self.lib(b'f', key, &|| self.make_pixel(f, po, key, true))
     }
 
     /// The preparation's (`libprep`): the pixel stage's library made into the store, not kept.
     pub fn prepare_pixel(&self, f: &super::PipeFactory, po: &rdna::translate::Output) -> Result<(), String> {
         let key = Self::pixel_key(Some(po));
-        let p = self.make_pixel(f, Some(po), key)?;
+        let p = self.make_pixel(f, Some(po), key, false)?;
         unsafe { f.device.destroy_pipeline(p, None) };
         Ok(())
     }
@@ -529,20 +542,18 @@ impl GfxLibs {
         k.get()
     }
 
-    fn make_pixel(&self, f: &super::PipeFactory, po: Option<&rdna::translate::Output>, key: u64) -> Result<vk::Pipeline, String> {
+    fn make_pixel(&self, f: &super::PipeFactory, po: Option<&rdna::translate::Output>, key: u64, linked: bool) -> Result<vk::Pipeline, String> {
         let dev = &f.device;
         {
             let pm = po.map(|p| stage_module(dev, &p.spirv)).transpose()?;
-            let stages: Vec<vk::PipelineShaderStageCreateInfo> = pm.map(|m| vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(m).name(c"main")).into_iter().collect();
+            let stages: Vec<vk::PipelineShaderStageCreateInfo> = pm.map(|m| crate::gpu::stage_info(vk::ShaderStageFlags::FRAGMENT, m)).into_iter().collect();
             let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
             let dss = vk::PipelineDepthStencilStateCreateInfo::default();
             let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&GFX_DYNS);
             let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
             let info = vk::GraphicsPipelineCreateInfo::default().flags(vk::PipelineCreateFlags::LIBRARY_KHR).stages(&stages).multisample_state(&ms).depth_stencil_state(&dss).dynamic_state(&dy).layout(self.layout).push_next(&mut lib);
             let r = Self::through(f, b'f', key, info);
-            if let Some(m) = pm {
-                unsafe { dev.destroy_shader_module(m, None) };
-            }
+            self.modules_done(dev, linked && r.is_ok(), pm.into_iter());
             r
         }
     }
@@ -618,6 +629,11 @@ impl GfxLibs {
                 unsafe { d.destroy_pipeline(*p, None) };
             }
         }
+        if let Some(k) = &self.modules {
+            for m in std::mem::take(&mut *k.lock().unwrap_or_else(|e| e.into_inner())) {
+                unsafe { d.destroy_shader_module(m, None) };
+            }
+        }
         unsafe {
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_set_layout(self.set_layout, None);
@@ -664,6 +680,20 @@ pub struct BuiltGfx {
     pub cpu_in: std::time::Duration,
     marked: bool,
     heavy: usize,
+}
+
+impl BuiltGfx {
+    /// Its pipeline (and layouts of its own) destroyed (the preparation's: made for the store, not
+    /// kept), as `Exec::free_built_gfx`.
+    pub fn destroy(self, d: &ash::Device) {
+        unsafe {
+            d.destroy_pipeline(self.pipeline, None);
+            if !self.shared {
+                d.destroy_pipeline_layout(self.layout, None);
+                d.destroy_descriptor_set_layout(self.set_layout, None);
+            }
+        }
+    }
 }
 
 /// The graphics pipeline of a vertex and pixel stage with `d` baked, on any thread
@@ -757,7 +787,7 @@ pub fn build_gfx(f: &super::PipeFactory, vh: u64, ph: u64, vs: (&[rdna::Inst], &
             return Err(e);
         }
     };
-    let mut stages = vec![vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vm).name(c"main")];
+    let mut stages = vec![crate::gpu::stage_info(vk::ShaderStageFlags::VERTEX, vm)];
     let gm = if d.rect {
         let mask = vo.param_mask | po.as_ref().map_or(0, |p| p.in_mask);
         match module(&rdna::translate::gs::rect_list_gs(vo.param_mask, mask)) {
@@ -777,10 +807,10 @@ pub fn build_gfx(f: &super::PipeFactory, vh: u64, ph: u64, vs: (&[rdna::Inst], &
         None
     };
     if let Some(m) = gm {
-        stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::GEOMETRY).module(m).name(c"main"));
+        stages.push(crate::gpu::stage_info(vk::ShaderStageFlags::GEOMETRY, m));
     }
     if let Some(m) = pm {
-        stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(m).name(c"main"));
+        stages.push(crate::gpu::stage_info(vk::ShaderStageFlags::FRAGMENT, m));
     }
     let vi = vk::PipelineVertexInputStateCreateInfo::default();
     let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology_of(d.topology_class));
@@ -1078,7 +1108,7 @@ impl Exec {
             }
         }
         if let DrawArgs::Indirect { args: a, max, stride, count, index } = args {
-            if index.is_some_and(|(i, _)| !self.mirror.contains(i, 4)) {
+            if index.is_some_and(|(i, _, _)| !self.mirror.contains(i, 4)) {
                 return Err(format!("indices at {:#x} outside the mirror", index.map_or(0, |x| x.0)));
             }
             if gather.is_empty() {
@@ -1119,13 +1149,13 @@ impl Exec {
         // open batch and waits for all the work.)
         let (call, guard) = match args {
             DrawArgs::Direct { count, instances, first_vertex, first_instance } => (Call::Direct { count, instances, first_vertex, first_instance }, None),
-            DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance } => (Call::Indexed { count, instances, index: index - self.mirror.base, ty, base_vertex, first_instance }, None),
+            DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance, index_bytes } => (Call::Indexed { count, instances, index: index - self.mirror.base, index_bytes: index_bytes.min(self.mirror.size.saturating_sub(index - self.mirror.base)), ty, base_vertex, first_instance }, None),
             DrawArgs::Indirect { max, count: None, index, .. } if !gather.is_empty() => {
                 // (Gathered: the copies end to end, a record's dwords apart.)
                 let m = self.mirror.base;
                 let words = if index.is_some() { 5 } else { 4 };
                 let (b, o, j) = self.guard_gather(gather, words, 1 << 28, super::GUARD_DRAW)?;
-                (Call::Indirect { buf: b, off: o, max, stride: 4 * words, count: None, index: index.map(|(i, ty)| (i - m, ty)) }, Some(j))
+                (Call::Indirect { buf: b, off: o, max, stride: 4 * words, count: None, index: index.map(|(i, ty, n)| (i - m, ty, n.min(self.mirror.size.saturating_sub(i - m)))) }, Some(j))
             }
             DrawArgs::Indirect { args: a, max, stride, count, index } => {
                 let m = self.mirror.base;
@@ -1138,7 +1168,7 @@ impl Exec {
                 } else {
                     (self.mirror.buffer, a - m, None)
                 };
-                (Call::Indirect { buf: rb, off: ro, max, stride, count: count.map(|c| c - m), index: index.map(|(i, ty)| (i - m, ty)) }, job)
+                (Call::Indirect { buf: rb, off: ro, max, stride, count: count.map(|c| c - m), index: index.map(|(i, ty, n)| (i - m, ty, n.min(self.mirror.size.saturating_sub(i - m)))) }, job)
             }
         };
         // (Its records' loads copied from the mirror before the batch's rendering instance, `copies`.)
@@ -1260,13 +1290,13 @@ impl Exec {
         }
         let call = match args {
             DrawArgs::Direct { count, instances, first_vertex, first_instance } => Call::Direct { count, instances, first_vertex, first_instance },
-            DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance } => Call::Indexed { count, instances, index: index - self.mirror.base, ty, base_vertex, first_instance },
+            DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance, index_bytes } => Call::Indexed { count, instances, index: index - self.mirror.base, index_bytes: index_bytes.min(self.mirror.size.saturating_sub(index - self.mirror.base)), ty, base_vertex, first_instance },
             DrawArgs::Indirect { args: a, max, stride, count, index } => {
                 let m = self.mirror.base;
                 let (rb, ro) = guarded.unwrap_or((self.mirror.buffer, a - m));
                 // (Gathered: the copies end to end, a record's dwords apart.)
                 let stride = if gather.is_empty() { stride } else if index.is_some() { 20 } else { 16 };
-                Call::Indirect { buf: rb, off: ro, max, stride, count: count.map(|c| c - m), index: index.map(|(i, ty)| (i - m, ty)) }
+                Call::Indirect { buf: rb, off: ro, max, stride, count: count.map(|c| c - m), index: index.map(|(i, ty, n)| (i - m, ty, n.min(self.mirror.size.saturating_sub(i - m)))) }
             }
         };
         let probe = self.stencil_probe && stencil.is_some();
@@ -1345,7 +1375,19 @@ impl Batch {
 /// What recording a batch needs of the executor besides the batch (`record_batch_with`): the
 /// device, the buffers its copies and calls read, the descriptor heap, the checkpoints. Made once
 /// (`Exec::rec_ctx`); the recording worker holds one too (`RecWorker`).
+/// Binds the title's index buffer at mirror offset `at`, `bytes` long where the device reads 0
+/// past a sized bind (maintenance5 with robustness2, `RecCtx::m5`), as the title's GPU does past
+/// INDEX_BUFFER_SIZE; else to the mirror's end.
+unsafe fn bind_index(ctx: &RecCtx, cb: vk::CommandBuffer, m: vk::Buffer, at: u64, ty: vk::IndexType, bytes: u64) {
+    match &ctx.m5 {
+        // (0: no size known, to the mirror's end.)
+        Some(m5) if bytes > 0 => unsafe { m5.cmd_bind_index_buffer2(cb, m, at, bytes, ty) },
+        _ => unsafe { ctx.device.cmd_bind_index_buffer(cb, m, at, ty) },
+    }
+}
+
 pub(crate) struct RecCtx {
+    pub(crate) m5: Option<ash::khr::maintenance5::Device>,
     pub(crate) device: ash::Device,
     pub(crate) mirror: vk::Buffer,
     pub(crate) ring: vk::Buffer,
@@ -1487,13 +1529,13 @@ pub(crate) fn record_draw_with(ctx: &RecCtx, cb: vk::CommandBuffer, dr: &BatchDr
         match dr.call {
             _ if dr.clear_only => {}
             Call::Direct { count, instances, first_vertex, first_instance } => d.cmd_draw(cb, count, instances.max(1), first_vertex, first_instance),
-            Call::Indexed { count, instances, index, ty, base_vertex, first_instance } => {
-                d.cmd_bind_index_buffer(cb, m, index, ty);
+            Call::Indexed { count, instances, index, ty, base_vertex, first_instance, index_bytes } => {
+                bind_index(ctx, cb, m, index, ty, index_bytes);
                 d.cmd_draw_indexed(cb, count, instances.max(1), 0, base_vertex, first_instance);
             }
             Call::Indirect { buf, off, max, stride, count, index } => {
-                if let Some((i, ty)) = index {
-                    d.cmd_bind_index_buffer(cb, m, i, ty);
+                if let Some((i, ty, n)) = index {
+                    bind_index(ctx, cb, m, i, ty, n);
                     match count {
                         Some(c) => d.cmd_draw_indexed_indirect_count(cb, buf, off, m, c, max, stride),
                         None => d.cmd_draw_indexed_indirect(cb, buf, off, max, stride),

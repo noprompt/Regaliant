@@ -45,6 +45,9 @@ pub struct Ctx {
     pub max_push: u32,
     /// VK_EXT_external_memory_host (zero-copy access to guest memory).
     pub ext_host: Option<ash::ext::external_memory_host::Device>,
+    /// Guest memory imported as dma-bufs instead, where the device wants it (`native::dmabuf`).
+    #[cfg(target_os = "linux")]
+    dma_buf: Option<::native::dmabuf::Importer>,
     /// VK_NV_device_diagnostic_checkpoints (DS_GPU_CHECKPOINTS=1): markers
     /// read back after a device loss.
     pub checkpoints: Option<ash::nv::device_diagnostic_checkpoints::Device>,
@@ -612,6 +615,15 @@ fn init_inner() -> Result<(), String> {
         // driver may not turn into exclusive mode (`present`); HDR metadata for HDR10 output.
         let dev_exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
         let dev_has = |n: &CStr| dev_exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
+        #[cfg(target_os = "linux")]
+        let want_dma_buf = ::native::dmabuf::extensions(props.vendor_id, &|n| dev_has(n));
+        #[cfg(target_os = "linux")]
+        {
+            for n in want_dma_buf.iter().flatten() {
+                dexts.push(n.as_ptr());
+            }
+            crate::info!("Linux guest memory imports: {}", if want_dma_buf.is_some() { "dma-bufs of its shared memory (udmabuf)" } else { "host pointers" });
+        }
         // The native renderer's pictures imported from its device on the same GPU
         // (`native_rt::present`, `DS_NATIVE_PRESENT=1`).
         if cfg!(windows) && dev_has(ash::khr::external_memory_win32::NAME) {
@@ -1280,6 +1292,8 @@ fn init_inner() -> Result<(), String> {
             push_desc: ash::khr::push_descriptor::Device::new(&instance, &device),
             max_push,
             ext_host: host_import.then(|| ash::ext::external_memory_host::Device::new(&instance, &device)),
+            #[cfg(target_os = "linux")]
+            dma_buf: want_dma_buf.map(|_| ::native::dmabuf::Importer::new(&instance, &device)),
             checkpoints: has_ckpt.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)),
             exec_props: has_stats.then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device)),
             calibrated: calibrated.then(|| ash::ext::calibrated_timestamps::Device::new(&instance, &device)),
@@ -2521,12 +2535,21 @@ impl Ctx {
     pub fn import_host(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
         let usage = if self.device_addresses { usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS } else { usage };
         let ext = self.ext_host.as_ref().ok_or("VK_EXT_external_memory_host not available")?;
-        let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
+        #[allow(unused_mut)]
+        let mut ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
         unsafe {
             let mut props = vk::MemoryHostPointerPropertiesEXT::default();
-            let r = (ext.fp().get_memory_host_pointer_properties_ext)(self.device.handle(), ht, ptr as *const std::ffi::c_void, &mut props);
-            if r != vk::Result::SUCCESS {
-                return Err(format!("vkGetMemoryHostPointerPropertiesEXT: {r}"));
+            #[cfg(target_os = "linux")]
+            let shared = self.dma_buf.as_ref().and_then(|d| d.open(ptr, size)).map(|(fd, bits)| {
+                ht = ::native::dmabuf::HANDLE;
+                props.memory_type_bits = bits;
+                fd
+            });
+            if ht == vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT {
+                let r = (ext.fp().get_memory_host_pointer_properties_ext)(self.device.handle(), ht, ptr as *const std::ffi::c_void, &mut props);
+                if r != vk::Result::SUCCESS {
+                    return Err(format!("vkGetMemoryHostPointerPropertiesEXT: {r}"));
+                }
             }
             let mut ebi = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(usage)).push_next(&mut ebi);
@@ -2548,9 +2571,16 @@ impl Ctx {
             }
             let mut imp = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(ht).host_pointer(ptr as *mut std::ffi::c_void);
             let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-            let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty).push_next(&mut imp);
+            let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
             let ai = if self.device_addresses { ai.push_next(&mut fl) } else { ai };
-            let mem = match self.device.allocate_memory(&ai, None) {
+            #[cfg(target_os = "linux")]
+            let made = match shared {
+                Some(fd) => ::native::dmabuf::allocate(&self.device, ai, fd),
+                None => self.device.allocate_memory(&ai.push_next(&mut imp), None),
+            };
+            #[cfg(not(target_os = "linux"))]
+            let made = self.device.allocate_memory(&ai.push_next(&mut imp), None);
+            let mem = match made {
                 Ok(m) => m,
                 Err(e) => {
                     self.device.destroy_buffer(buf, None);

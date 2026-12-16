@@ -1382,6 +1382,9 @@ pub fn commit_census() -> String {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let t0 = std::time::Instant::now();
     let (mut guest, mut low, mut high, mut mapped, mut image, mut regions) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    // (Outside the guest range, the write-combined part: the graphics driver's, which grew with
+    // the video memory in the census of 2026-12-06: told apart so each census says it.)
+    let mut wc = 0u64;
     // (`DS_MEM_TOP=1`, diagnosis: the largest committed allocations outside the guest range, by
     // their allocation base: (committed bytes, regions, the protections seen).)
     let top_wanted = env_is("DS_MEM_TOP", "1");
@@ -1401,6 +1404,9 @@ pub fn commit_census() -> String {
                 e.0 += size;
                 e.1 += 1;
                 e.2 |= info.Protect;
+            }
+            if info.Type == MEM_PRIVATE && !(GUEST_BASE..GUEST_END).contains(&start) && info.Protect & 0x400 != 0 {
+                wc += size;
             }
             match info.Type {
                 MEM_PRIVATE if (GUEST_BASE..GUEST_END).contains(&start) => guest += size,
@@ -1427,12 +1433,13 @@ pub fn commit_census() -> String {
         String::new()
     };
     format!(
-        "memory: private commit {:.2} GiB, working set {:.2} GiB (Windows); committed: guest range {:.2} GiB, below it {:.2}, above it {:.2}, mapped sections {:.2}, modules {:.2} ({regions} regions, {} ms){top}",
+        "memory: private commit {:.2} GiB, working set {:.2} GiB (Windows); committed: guest range {:.2} GiB, below it {:.2}, above it {:.2} (write-combined {:.2} of those two), mapped sections {:.2}, modules {:.2} ({regions} regions, {} ms){top}",
         if ok { gib(c.PrivateUsage as u64) } else { f64::NAN },
         if ok { gib(c.WorkingSetSize as u64) } else { f64::NAN },
         gib(guest),
         gib(low),
         gib(high),
+        gib(wc),
         gib(mapped),
         gib(image),
         t0.elapsed().as_millis()
@@ -2176,6 +2183,7 @@ pub fn take_written(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> Opt
     // resets is marked for it, `native_rt::ww`; off unless its every-frame executor runs.)
     let ww = crate::native_rt::ww::take_begin(who);
     let r = take_written_census(base, size, out, who);
+    crate::native_rt::ww::sim_race_wait(ww);
     crate::native_rt::ww::take_end(ww, &out[first..]);
     if ww_census_on() && out.len() > first {
         ww_census(&out[first..]);
@@ -2917,6 +2925,8 @@ pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: 
     use std::sync::atomic::Ordering::Relaxed;
     // Mirror mode: no-access pages with GPU-written dwords first.
     crate::gpu::resident::release_range(base, len);
+    // (No import of the range meanwhile, `importgate`.)
+    let _gate = into_guest.then(|| crate::native_rt::importgate::io(base, len));
     const TRIES: u32 = 8;
     let mut tries = 0;
     let traced = crate::gpu::fe2::traced(base & !4095, base.saturating_add(len));

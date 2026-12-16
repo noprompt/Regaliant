@@ -5054,6 +5054,9 @@ mod tests {
     /// which the first heap allocation reserved (tests too), or reserved
     /// here when it was not. None when that fails (the test is skipped).
     fn commit_at(want: u64, n: u64) -> Option<u64> {
+        // (Linux: the first allocation only holds the range, `platform::alloc`.)
+        #[cfg(target_os = "linux")]
+        crate::mem::reserve_guest_range().unwrap();
         let mut a = unsafe { VirtualAlloc(want as _, n as usize, MEM_COMMIT, PAGE_READWRITE) } as u64;
         if a == 0 {
             a = unsafe { VirtualAlloc(want as _, n as usize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as u64;
@@ -5108,6 +5111,10 @@ mod tests {
             assert_eq!(unsafe { std::ptr::read_volatile((a + 4 * PAGE) as *const u32) }, 123);
         }
         disarm_range(a, a + n);
+        // (Linux: pages of the guest range's one reservation.)
+        #[cfg(target_os = "linux")]
+        unsafe { VirtualFree(a as _, n as usize, MEM_DECOMMIT) };
+        #[cfg(windows)]
         unsafe { VirtualFree(a as _, 0, MEM_RELEASE) };
     }
 

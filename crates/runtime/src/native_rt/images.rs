@@ -320,6 +320,13 @@ impl Made {
 /// bake.
 const PER_FRAME_WRITES: u32 = 8;
 
+/// The flips a texture that came back within 300 flips of its give-back is left by `evict_unused`
+/// (`Reg::came_back`): 1,800 (`DS_NATIVE_CAME_BACK_HOLD=<flips>` for the A/B, 0 none).
+fn came_back_hold() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_CAME_BACK_HOLD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1_800))
+}
+
 /// The system memory the GPU's images given back with their content may hold (`Reg::paged`):
 /// past it the longest held is dropped (its image counted as lost, `lost_gpu`), so that the pages
 /// of places left long ago do not keep the newest out.
@@ -411,7 +418,7 @@ pub struct Reg {
     bc_over_seen: HashSet<(u64, u64)>,
     /// The texels a strided store reaches (`strided_texels`), by image, swizzle mode, stride and
     /// the image's offset from the store's start.
-    strided: HashMap<(ImageKey, u32, u32, u64), std::sync::Arc<Vec<(u32, u32, u32, u32)>>>,
+    strided: HashMap<(ImageKey, u32, u32, u64, usize), std::sync::Arc<Vec<(u32, u32, u32, u32)>>>,
     /// The guest memory an image spans, from a T# of it (`own_span`), by key.
     spans: HashMap<ImageKey, u64>,
     /// The images traced programs sample (`DS_NATIVE_EXEC_TRACE`), for `note_buffer_stores`.
@@ -477,6 +484,9 @@ pub struct Reg {
     /// The depth-stencil image each stencil plane the draws bind belongs to
     /// (`note_stencil`), as main's `stencil_of`.
     stencil_of: HashMap<u64, ImageKey>,
+    /// The sampled heap indices that hold (or wait in a round of `Linger` for) a stencil view:
+    /// their owner is a depth image, and they are no depth views (`view_is_depth`).
+    stencil_idx: HashSet<u32>,
     /// The images bound, targeted or fed since the last sync: the working
     /// set `release_unused` keeps.
     used: HashSet<ImageKey>,
@@ -566,6 +576,9 @@ pub struct Reg {
     /// written beside `probe.txt` as `probe-<op>-<base>-<format>-<w>x<h>x1.bin` (`dumppng.py`
     /// reads them): what a pass added where the dump's own images were cleared by the frame's end.
     probe_saves: Vec<(String, Vec<u8>)>,
+    /// `DS_NATIVE_SNAP` (diagnosis): copies of images made on the GPU after the ops of a dumped
+    /// frame that name their bases (`probe_after`), each with its op, written with the dump.
+    snaps: Vec<(usize, ImageKey, NImage)>,
     import_release: Vec<(u64, u64)>,
     /// Images of the executor's own made when main had no image of theirs to share yet (or one
     /// in memory not exported), tried again at the flips (`promote`), with the tries so far.
@@ -581,6 +594,12 @@ pub struct Reg {
     lost_gpu_remade: u64,
     /// Textures given back by `evict_unused` or a slab's draining, with the flip (`remade_after`).
     evicted_at: HashMap<ImageKey, u64>,
+    /// Textures made again within 300 flips of their give-back, with the flip they came back:
+    /// `evict_unused` leaves them for 1,800 flips (`came_back_hold`). On an 8 GB card under
+    /// pressure 10,300 of 19,900 textures given back in 32 minutes came back that soon, each one
+    /// filled again on the executor's thread for memory it took again at once (a 3070 Ti's log,
+    /// 2026-12-13).
+    came_back: HashMap<ImageKey, u64>,
     /// Diagnosis: the GPU's images made again zeroed, until the GPU writes them (the flip made
     /// again), and the count of those a sampled view read first (directly, named in a table of
     /// views): content lost on screen (`zeroed_check`).
@@ -1032,6 +1051,18 @@ fn probe_cfg() -> Option<&'static (f32, f32, f32, f32, Vec<u64>)> {
     .as_ref()
 }
 
+/// `DS_NATIVE_SNAP=<base>+<base>...` (diagnosis, 2026-12-13: the opening lightning's colour
+/// blocks): in a frame dump, after every op whose line names one of those bases with its format
+/// and size (a draw's targets), the executor's image there copied on the GPU, with no wait for it
+/// (`DS_NATIVE_PROBE` waits for the GPU after every op, which hides a race), the copies written
+/// with the dump as `snap-<op>-<base>-<format>-<w>x<h>x1.bin` (at most 24 a dump).
+fn snap_cfg() -> &'static [u64] {
+    static V: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        std::env::var("DS_NATIVE_SNAP").ok().map(|s| s.split(['+', ',', ':']).filter_map(|b| u64::from_str_radix(b.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default()
+    })
+}
+
 /// `DS_NATIVE_WATCH_INIT=<base>+<base>...` (diagnosis): how the executor's images at those bases
 /// get contents other than the GPU's work, each with the title's flip: made (over main's memory,
 /// with main's bytes as they stand, or its own), filled from main's cache (each piece's largest
@@ -1289,9 +1320,14 @@ impl Reg {
         self.used.clear();
     }
 
+    /// Whether `note_frame_op` records this frame's operations (so their lines are worth making).
+    pub fn frame_noting(&self) -> bool {
+        ((self.frame_touched.is_some() && !super::exec::dump_rolling()) || frame_lists().is_some()) && self.frame_progs.len() < 200_000
+    }
+
     /// A dispatch or draw of the frame being dumped (`native dumpframe`), for its `programs.txt`.
     pub fn note_frame_op(&mut self, line: impl FnOnce() -> String) {
-        if (self.frame_touched.is_some() || frame_lists().is_some()) && self.frame_progs.len() < 200_000 {
+        if ((self.frame_touched.is_some() && !super::exec::dump_rolling()) || frame_lists().is_some()) && self.frame_progs.len() < 200_000 {
             self.frame_progs.push(line());
         }
     }
@@ -1299,8 +1335,41 @@ impl Reg {
     /// After a draw or dispatch of the frame being dumped (`DS_NATIVE_PROBE`): the probed boxes
     /// read, each change noted with the op (the last one `note_frame_op` took).
     pub fn probe_after(&mut self, ex: &mut Exec) {
-        if self.frame_touched.is_none() {
+        // (`DS_NATIVE_DUMP_AFTER=<hash>:0` records every frame: neither probes nor copies there.)
+        if self.frame_touched.is_none() || super::exec::dump_rolling() {
             return;
+        }
+        let snap = snap_cfg();
+        if !snap.is_empty() && self.snaps.len() < 24 {
+            if let Some(line) = self.frame_progs.last() {
+                let op = self.frame_progs.len() - 1;
+                let keys: Vec<ImageKey> = self
+                    .images
+                    .keys()
+                    .filter(|k| snap.contains(&k.base) && !block_format(k.format) && !crate::gpu::images::is_depth(k.format) && line.contains(&format!("{:#x} {:?} {}x{} ", k.base, k.format, k.width, k.height)))
+                    .copied()
+                    .collect();
+                for k in keys {
+                    if self.snaps.len() >= 24 {
+                        break;
+                    }
+                    let made = {
+                        let src = &self.images[&k].n;
+                        let desc = ::native::exec::ImageDesc { levels: 1, ..src.desc };
+                        ex.make_image(&desc).and_then(|dst| match ex.copy_blocks(src, &dst, 1, 1) {
+                            Ok(()) => Ok(dst),
+                            Err(e) => {
+                                ex.retire_image(dst, Vec::new());
+                                Err(e)
+                            }
+                        })
+                    };
+                    match made {
+                        Ok(dst) => self.snaps.push((op, k, dst)),
+                        Err(e) => self.probe_lines.push(format!("op {op}: no copy of {:#x} {:?} {}x{} ({e})", k.base, k.format, k.width, k.height)),
+                    }
+                }
+            }
         }
         let Some((x0, x1, y0, y1, bases)) = probe_cfg() else { return };
         let mut keys: Vec<ImageKey> = self.images.keys().filter(|k| bases.contains(&k.base) && !block_format(k.format)).copied().collect();
@@ -1479,16 +1548,32 @@ impl Reg {
     /// A depth target's stencil plane at `plane` belongs to the image of
     /// `key`: textures there sample its stencil aspect, as main samples a
     /// rendered stencil (an R8_UINT image of their own would never see the
-    /// draws' stencil). Views made over the plane before are made again.
-    pub fn note_stencil(&mut self, plane: u64, key: &ImageKey) {
+    /// draws' stencil). Views made over the plane before are made again: those work the GPU has not
+    /// finished may read once it is past that work (`Linger`), as a new image's. (Written at once,
+    /// the menus' TAA of the frame before read the stencil of a 3840x2160 depth image as it was
+    /// made, before its memory was mapped: on AMD's driver the device was lost as the character
+    /// creator opened, 2 of ~33 runs, each fault in that image's stencil plane.)
+    pub fn note_stencil(&mut self, ex: &Exec, plane: u64, key: &ImageKey) {
         let k = self.resolved(key);
         if plane == 0 || self.stencil_of.get(&plane) == Some(&k) {
             return;
         }
         self.stencil_of.insert(plane, k);
         let stale: Vec<u32> = self.by_base.get(&plane).into_iter().flatten().filter(|e| !e.1).map(|e| e.0).collect();
+        let from = ex.pending_from().saturating_sub(1);
+        let mut busy: Vec<(u32, bool)> = Vec::new();
         for i in stale {
-            self.made.remove(&(i, 0));
+            if linger_on() && self.made.is_ok(i, 0) && self.idx_flip[0].get(i as usize).is_some_and(|&f| f > 0 && f >= from) {
+                busy.push((i, false));
+            } else {
+                self.made.remove(&(i, 0));
+            }
+        }
+        if !busy.is_empty() {
+            for &(i, st) in &busy {
+                self.linger_drop(i, st);
+            }
+            self.linger_begin(None, busy, "another image's stencil at their plane");
         }
     }
 
@@ -2012,6 +2097,13 @@ impl Reg {
             let age = self.now.saturating_sub(at);
             self.stats.remade_after[if age < 60 { 0 } else if age < 300 { 1 } else if age < 1_800 { 2 } else { 3 }] += 1;
             self.stats.remade_bytes += self.images.get(key).map_or(0, |i| i.n.bytes);
+            if age < 300 {
+                self.came_back.insert(*key, self.now);
+                if self.came_back.len() > 65_536 {
+                    let cut = self.now.saturating_sub(came_back_hold());
+                    self.came_back.retain(|_, f| *f >= cut);
+                }
+            }
         }
         if gpu && watch_init(key.base) {
             crate::info!("native exec: watch init: {:#x} {:?} {}x{}x{} made zeroed for the GPU's writes at title flip {} (to be written {}, depth {}, written before {}, a storage T# {})", key.base, key.format, key.width, key.height, key.layers, self.title_flip, self.for_write, crate::gpu::images::is_depth(key.format), self.gpu_made.contains(&gpu_mem(key)), self.storage_writes(key));
@@ -2685,6 +2777,48 @@ impl Reg {
         Ok(v)
     }
 
+    /// Every index of the sampled and storage heaps holding a 2D view of zeros of its part's number
+    /// class, once at the run's start (2026-12-15): an index no view was put at had an unwritten
+    /// descriptor, which a program read where its handle named none (index 0, which the registry
+    /// leaves out: GPU-assisted validation, -083634, the wind simulation's update), and Vulkan
+    /// leaves such a read to the driver. The title's GPU reads zeros through an empty T#. Real views
+    /// are put over these as before.
+    pub fn fill_heap(&mut self, ex: &mut Exec) -> Result<(), String> {
+        let mut n = 0u64;
+        for storage in [false, true] {
+            for class in [NumClass::Float, NumClass::Uint, NumClass::Sint] {
+                let (start, len) = rdna::translate::native::class_part(storage, class);
+                // (The sampled float part's of a depth format: a program may compare-sample an
+                // index before the title's depth view is there, which R32_SFLOAT does not allow,
+                // -094647. Sampled without comparison it reads its zeros all the same.)
+                let v = if !storage && class == NumClass::Float { self.dummy_depth(ex, vk::ImageViewType::TYPE_2D)? } else { self.dummy(ex, vk::ImageViewType::TYPE_2D, storage, class)? };
+                ex.heap_fill(if storage { HEAP_STORAGE } else { HEAP_SAMPLED }, start, len, v);
+                n += len as u64;
+            }
+        }
+        crate::info!("native exec: the heaps' {n} image indices hold views of zeros until the title's views are put there");
+        Ok(())
+    }
+
+    /// A sampled view (`vt`: 2D or 2D array) of a 1x1 D32_SFLOAT image of depth 0 (`fill_heap`,
+    /// a depth handle's `dummy_view`), made once a type.
+    fn dummy_depth(&mut self, ex: &mut Exec, vt: vk::ImageViewType) -> Result<vk::ImageView, String> {
+        let key = (vt.as_raw(), false, 3u8);
+        if let Some((_, v)) = self.dummies.get(&key) {
+            return Ok(*v);
+        }
+        let format = vk::Format::D32_SFLOAT;
+        ex.images.own_next = true;
+        let n = ex.make_image(&ImageDesc { format, width: 1, height: 1, layers: 1, levels: 1, ty3d: false, cube: false });
+        ex.images.own_next = false;
+        let n = n?;
+        ex.clear_image(&n, Some((0.0, 0)), None, 0, 1)?;
+        let v = ex.image_view(&n, vt, format, vk::ComponentMapping::default(), 0, 1, 0, 1, false)?;
+        self.stats.dummies += 1;
+        self.dummies.insert(key, (n, v));
+        Ok(v)
+    }
+
     /// A dummy view of zeros at heap index `i` (`storage`: of the storage heap) of the type the
     /// handle's view has, for each of a mips view's `MIP_VIEWS` (`dummy`).
     fn dummy_view(&mut self, ex: &mut Exec, i: u32, storage: bool, view: View) -> Result<(), String> {
@@ -2695,7 +2829,9 @@ impl Reg {
             ImageDim::Cube | ImageDim::CubeArray | ImageDim::D2Array | ImageDim::D1Array => vk::ImageViewType::TYPE_2D_ARRAY,
             _ => vk::ImageViewType::TYPE_2D,
         };
-        let v = self.dummy(ex, vt, storage, view.class)?;
+        // (A depth handle's of a depth format, which a compare-sample takes: R32_SFLOAT is not
+        // one, -125810.)
+        let v = if view.depth && !storage && matches!(vt, vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_2D_ARRAY) { self.dummy_depth(ex, vt)? } else { self.dummy(ex, vt, storage, view.class)? };
         let binding = if storage { HEAP_STORAGE } else { HEAP_SAMPLED };
         for k in 0..if view.mips { MIP_VIEWS } else { 1 } {
             ex.heap_put_ordered(binding, i + k, v, vk::Sampler::null());
@@ -2705,8 +2841,11 @@ impl Reg {
         Ok(())
     }
 
-    /// Heap index `i` holds no image's view now (a dummy's, a stencil plane's): `idx_owner`.
+    /// Heap index `i` holds no image's view now (a dummy's): `idx_owner`.
     fn idx_owner_clear(&mut self, i: u32, storage: bool) {
+        if !storage {
+            self.stencil_idx.remove(&i);
+        }
         if let Some(o) = self.idx_owner[storage as usize].get_mut(i as usize) {
             *o = None;
         }
@@ -2744,7 +2883,9 @@ impl Reg {
             // showed black, run -174146.)
             self.dummy_view(ex, i, storage, view)?;
             self.stats.null_tsharps += 1;
-            if !in_guest {
+            // (The all-zero T# names no image for good, `IdRegistry::none`: its view is kept, not
+            // written again at each use while the GPU may read it.)
+            if !in_guest && raw != [0; 8] {
                 self.unreadable_view.insert((i, storage as u32));
             }
             return Ok(());
@@ -2827,8 +2968,17 @@ impl Reg {
                 self.views.push(v);
                 self.stats.views += 1;
                 self.stats.stencil_views += 1;
-                ex.heap_put_ordered(HEAP_SAMPLED, i, v, vk::Sampler::null());
-                self.idx_owner_clear(i, false);
+                // (As any image's view: held from the heap while a round of `Linger` makes it, and
+                // one of its image's, given up with it.)
+                match self.defer_writes.as_mut() {
+                    Some(w) => w.push((HEAP_SAMPLED, i, v)),
+                    None => {
+                        ex.heap_put_ordered(HEAP_SAMPLED, i, v, vk::Sampler::null());
+                        self.slot_check(ex, i, false, &dk);
+                    }
+                }
+                self.own_view(i, false, dk, vec![v]);
+                self.stencil_idx.insert(i);
                 return Ok(());
             }
         }
@@ -3042,6 +3192,16 @@ impl Reg {
         if self.defer_writes.is_none() {
             self.slot_check(ex, i, storage, &key);
         }
+        self.own_view(i, storage, key, made_views);
+        if !storage {
+            self.stencil_idx.remove(&i);
+        }
+        Ok(())
+    }
+
+    /// Heap index `i` holds (or will, `Linger`) a view of `key`'s image: its owner, the views
+    /// made for it destroyed with the image.
+    fn own_view(&mut self, i: u32, storage: bool, key: ImageKey, views: Vec<vk::ImageView>) {
         let owners = &mut self.idx_owner[storage as usize];
         if owners.len() <= i as usize {
             owners.resize((i as usize + 1).next_power_of_two(), None);
@@ -3049,10 +3209,9 @@ impl Reg {
         owners[i as usize] = Some(key);
         let users = self.view_users.entry(key).or_default();
         match users.iter_mut().find(|e| e.0 == i && e.1 == storage) {
-            Some(e) => e.2.extend(made_views),
-            None => users.push((i, storage, made_views)),
+            Some(e) => e.2.extend(views),
+            None => users.push((i, storage, views)),
         }
-        Ok(())
     }
 
     /// Whether the GPU's image `k` may hold content a later flip reads: one of its sampled views
@@ -3265,7 +3424,7 @@ impl Reg {
     /// image retired once the GPU passes the work recorded so far; a later use makes them again,
     /// filled from main's cache or over main's memory). A use: a heap index of one of its views
     /// made ready, or a draw to it or a depth feed into it (`last_drawn`). Not a depth image whose
-    /// stencil plane the draws sample (its stencil views are not the image's view users), nor
+    /// stencil plane the draws bind (`stencil_of`), nor
     /// one not yet filled. Returns the images and bytes given back.
     /// At most `max` a call, the longest unused first.
     /// (`max_bytes`: given back the longest unused first until that many bytes, under the budget's
@@ -3284,6 +3443,8 @@ impl Reg {
             .images
             .keys()
             .filter(|k| !self.unfilled.contains_key(k) && !self.stencil_of.values().any(|d| d == *k))
+            // (Not a texture that came back soon after its last give-back, for a while: `came_back`.)
+            .filter(|k| self.came_back.get(k).is_none_or(|&f| f + came_back_hold() <= now))
             // (The GPU's images that may hold content a later flip reads, `keeps_content`, only
             // when that content can be kept in system memory, `pageable`.)
             .filter(|k| !(self.gpu_written(k) && self.keeps_content(k) && !self.pageable(k)))
@@ -3488,7 +3649,11 @@ impl Reg {
             Some(s) => s,
             None => {
                 let (held, used) = (ex.images.slab_bytes, ex.images.slab_used());
-                if held.saturating_sub(used) < ::native::exec::SLAB_BYTES + used / 4 {
+                // (From a slab's worth of holes while the eviction rounds give back nothing then,
+                // `exec::slab_drain_first`; before 2026-12-14 from a slab and a quarter of those
+                // given out, which held 790 MiB of holes at an 8 GB budget undrained, run -104124.)
+                let floor = if super::exec::slab_drain_first() { 0 } else { used / 4 };
+                if held.saturating_sub(used) < ::native::exec::SLAB_BYTES + floor {
                     return (0, 0);
                 }
                 let mut per: HashMap<u32, (u64, bool)> = HashMap::default();
@@ -3683,7 +3848,7 @@ impl Reg {
     /// surfaces; a made view is not made again by `prepare`): a depth-compare program's command
     /// binding it takes its variant that compares on the GPU's sampler (`exec::Run::depth_entries`).
     pub fn view_is_depth(&self, i: u32) -> bool {
-        i != 0 && self.made.is_ok(i, 0) && self.idx_owner[0].get(i as usize).copied().flatten().is_some_and(|k| crate::gpu::images::is_depth(k.format))
+        i != 0 && self.made.is_ok(i, 0) && self.idx_owner[0].get(i as usize).copied().flatten().is_some_and(|k| crate::gpu::images::is_depth(k.format)) && !self.stencil_idx.contains(&i)
     }
 
     /// The image sampled heap index `i`'s view was made of, and whether that view is made and
@@ -3980,16 +4145,43 @@ impl Reg {
     /// are their own, apart from the mirror).
     /// The texels (level, layer, x, y) of `k` whose first byte a strided store reaches: an element
     /// of `size` bytes every `stride` bytes from `from`, placed by the image's swizzle (its T#'s,
-    /// from the views bound so far, `sw_mode_of`). None when its T# or layout is unknown, the
-    /// element is not one texel, or the image is 3D, depth or block-compressed. Cached: the title
-    /// resets the same history images this way again and again.
-    pub fn strided_texels(&mut self, k: &ImageKey, from: u64, stride: u32, size: usize, unit: usize) -> Option<std::sync::Arc<Vec<(u32, u32, u32, u32)>>> {
-        if k.ty3d || size != unit || unit == 0 || !unit.is_power_of_two() || stride == 0 || stride as usize % unit != 0 || k.base < from || block_format(k.format) || crate::gpu::images::is_depth(k.format) {
+    /// from the views bound so far, `sw_mode_of`): the texels starting `sub` bytes into an element
+    /// (an element of several texels written a position at a time, two 4-byte ints over an R32
+    /// image or 8 bytes over an R8 one among them: until
+    /// 2026-12-14 only an element of one texel, the others' fills left out, the history kept old
+    /// bytes in three faulty players' sessions). None when its T# or layout is unknown, the element
+    /// is not whole texels, or the image is 3D, block-compressed or depth other than D32 (a depth
+    /// chain's level reset so, 12-11's runs and an RTX 5070 Ti's flickering session). Cached: the title resets
+    /// the same history images this way again and again.
+    /// Why `strided_texels` gives none for these (its first failing condition), for the log.
+    pub fn strided_why(&mut self, k: &ImageKey, stride: u32, size: usize, unit: usize) -> String {
+        if k.ty3d {
+            return "a volume image".into();
+        }
+        if unit == 0 || !unit.is_power_of_two() || size % unit != 0 || stride as usize % unit != 0 {
+            return format!("its element ({size} bytes every {stride}) not whole texels of {unit} bytes");
+        }
+        if (k.width as u64) * (k.height as u64) * (k.layers.max(1) as u64) > 1 << 24 {
+            return "more than 16 M texels".into();
+        }
+        let Some(sw) = self.sw_mode_of(k) else { return "its swizzle not known (no T# of it bound so far)".into() };
+        if crate::gpu::tiling::layout(sw, unit.trailing_zeros(), k.width, k.height, k.levels.max(1), false).is_none() {
+            return format!("no layout for its swizzle mode {sw}");
+        }
+        "more than 16 M texels at one position".into()
+    }
+
+    pub fn strided_texels(&mut self, k: &ImageKey, from: u64, stride: u32, size: usize, unit: usize, sub: usize) -> Option<std::sync::Arc<Vec<(u32, u32, u32, u32)>>> {
+        if k.ty3d || unit == 0 || size % unit != 0 || size == 0 || size > stride as usize || sub % unit.max(1) != 0 || sub >= size || !unit.is_power_of_two() || stride == 0 || stride as usize % unit != 0 || k.base < from || block_format(k.format) || (crate::gpu::images::is_depth(k.format) && !(super::exec::fill_wide() && k.format == ash::vk::Format::D32_SFLOAT)) {
+            return None;
+        }
+        // (At most 16 M texels scanned a position: a large image's fill left out past it.)
+        if (k.width as u64) * (k.height as u64) * (k.layers.max(1) as u64) > 1 << 24 {
             return None;
         }
         let sw = self.sw_mode_of(k)?;
         let rel = k.base - from;
-        let key = (*k, sw, stride, rel);
+        let key = (*k, sw, stride, rel, sub);
         if let Some(v) = self.strided.get(&key) {
             return Some(v.clone());
         }
@@ -4000,12 +4192,13 @@ impl Reg {
             for layer in 0..k.layers.max(1) {
                 for y in 0..h {
                     for x in 0..w {
-                        if (lay.offset(level as usize, layer, x, y) + rel) % stride as u64 == 0 {
+                        if (lay.offset(level as usize, layer, x, y) + rel) % (stride as u64) == sub as u64 {
                             out.push((level, layer, x, y));
                         }
                     }
                 }
-                if out.len() > 4_000_000 {
+                // (As many as the scan: the texel scatter writes any count, 2026-12-15.)
+                if out.len() > 1 << 24 {
                     return None;
                 }
             }
@@ -4902,6 +5095,22 @@ impl Reg {
             }
             self.frame_prev = (cur, now);
         }
+        // (`DS_NATIVE_DUMP_AFTER=<hash>:0`: every frame recorded, the one that held the program's
+        // first dispatch dumped at its own flip and the next frame recorded as a dump of its own.)
+        let mut roll_dump = false;
+        if super::exec::dump_rolling() {
+            if super::exec::take_frame_dump_request() {
+                roll_dump = true;
+                super::exec::roll_done();
+            } else {
+                self.frame_touched = Some((Vec::new(), HashMap::default()));
+                self.frame_progs.clear();
+                self.probe_lines.clear();
+                self.probe_saves.clear();
+                self.probe_last.clear();
+                return;
+            }
+        }
         if let Some((order, by)) = self.frame_touched.take() {
             let Some(dir) = crate::run_dir() else { return };
             let dir = dir.join(format!("frame-{flip}"));
@@ -4956,8 +5165,22 @@ impl Reg {
             for (name, b) in std::mem::take(&mut self.probe_saves) {
                 let _ = std::fs::write(dir.join(name), b);
             }
+            for (op, key, img) in std::mem::take(&mut self.snaps) {
+                let len = Exec::level_bytes(&img, 0, 1, unit_of(key.format));
+                match ex.read_level(&img, 0, 0, 1, len) {
+                    Ok(b) => {
+                        let _ = std::fs::write(dir.join(format!("snap-{op:04}-{:x}-{:?}-{}x{}x1.bin", key.base, key.format, key.width, key.height)), &b);
+                    }
+                    Err(e) => crate::warn!("native exec: frame dump: the copy after op {op} not read: {e}"),
+                }
+                ex.retire_image(img, Vec::new());
+            }
             self.probe_last.clear();
             crate::info!("native exec: frame dump at flip {flip}: {n} images ({} MiB) in {}", bytes >> 20, dir.display());
+            if roll_dump {
+                self.frame_touched = Some((Vec::new(), HashMap::default()));
+                crate::info!("native exec: frame dump: the frame after flip {flip} recorded");
+            }
             return;
         }
         let clears = super::exec::take_clear_images_request();
