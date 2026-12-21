@@ -499,7 +499,7 @@ fn map_view_with(va: u64, n: u64, sec: Sec, off: u64, prot: u32, fresh: bool) ->
         let t = std::time::Instant::now();
         for (a, e) in stale {
             std::ptr::write_bytes((va + (a - off)) as *mut u8, 0, (e - a) as usize);
-            ZEROED[(sec == Sec::Anon) as usize].fetch_add(e - a, Ordering::Relaxed);
+            ZEROED[sec.anon_like() as usize].fetch_add(e - a, Ordering::Relaxed);
         }
         let t_zero = t.elapsed().as_micros() as u64;
         let t = std::time::Instant::now();

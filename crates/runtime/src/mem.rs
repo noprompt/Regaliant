@@ -3246,6 +3246,14 @@ fn section_of(kind: VmaKind) -> crate::sections::Sec {
     }
 }
 
+/// The section and offset of mapping `v`'s pages: its own section by `section_of` (on Linux
+/// `Sec::Code` is a memfd of its own, so aliases of module and internal mappings must name it,
+/// not the anonymous section), at direct memory's physical address or the section offset.
+fn section_pages(v: &Vma) -> (crate::sections::Sec, u64) {
+    let which = section_of(v.kind);
+    (which, if which == crate::sections::Sec::Dmem { v.phys } else { v.off })
+}
+
 static COMMIT_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Maps the views of a new mapping (`sections`): the guest view and its
@@ -3429,7 +3437,7 @@ pub fn bridge_aliases(start: u64, end: u64) -> Option<u8> {
     if p < end {
         return None;
     }
-    let target = |v: &Vma| if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
+    let target = section_pages;
     // (An alias in the slot over a mapping counts only when it maps that
     // mapping's section pages: `sections::alias_maps`.)
     let slot = (0..sec::ALIAS_SLOTS as u8).find(|&slot| {
@@ -3475,7 +3483,7 @@ pub fn alias_slot_current(start: u64, end: u64) -> Option<u8> {
     (0..sec::ALIAS_SLOTS as u8).find(|&slot| {
         vmas.iter().all(|v| {
             let (lo, hi) = (v.start.max(start), v.end().min(end));
-            let (which, off) = if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
+            let (which, off) = section_pages(v);
             sec::alias_maps(lo, hi - lo, slot, which, off + (lo - v.start))
         })
     })
@@ -3488,8 +3496,7 @@ pub fn alias_slot_current(start: u64, end: u64) -> Option<u8> {
 /// pages are reset.
 fn section_split(v: &Vma, at: u64, why: usize) {
     use crate::sections::{self as sec, Sec};
-    let which = section_of(v.kind);
-    let off = if which == Sec::Dmem { v.phys } else { v.off };
+    let (which, off) = section_pages(v);
     crate::memhooks::remapped(v.start, v.size, crate::memhooks::REMAP_PROTECT);
     let _readers_out = GUEST_READERS.write();
     let _arm = crate::gpu::resident::remap_guard_for(v.start, v.size);
